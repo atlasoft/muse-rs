@@ -1,0 +1,23 @@
+[package]
+name = "muse-rs"
+version = "0.1.0"
+edition = "2021"
+description = "Rust + CUDA inference engine for Muse Glimmer 1.5 (30B dense) GGUF"
+
+[[bin]]
+name = "muse"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+memmap2 = "0.9"
+rayon = "1"
+fancy-regex = "0.14"
+libc = "0.2"
+serde_json = { version = "1", features = ["preserve_order"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+debug = 1
