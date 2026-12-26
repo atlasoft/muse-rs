@@ -149,7 +149,12 @@ Of a 64-token pass (99 ms) 84% is the integer weight kernel, attention 2%, the s
 * dropping the minimum term's tensor-core operations alone makes it *slower* (0.43 ms): the kernel then
   asks L2 for activations faster than it delivers. With the activation traffic halved / quartered as
   well: 0.28 / 0.24 ms. So the two belong together: minimums through pre-summed inputs **and** 32 or 64
-  rows per activation load. Projected 18-30% off the weight kernel; not built yet;
+  rows per activation load. Projected 18-30% off the weight kernel. **Built and measured since: it
+  does not hold.** Two 16-row groups per block walking the same columns (bit-identical) gain nothing:
+  both miss L1 at the same moment and both go to L2. The minimum term through pre-summed digits
+  (bit-identical in passes of 7 and 12) makes a 64-token pass slower, 99 -> 117 ms, as the ablation
+  said it would on its own. Halving the fetches for real needs 32 rows in one warp's registers, which
+  do not fit (64 running sums). Left as it is; `~/.cache/muse-rs/backup/kernels.v17-*.cu` has the code;
 * the per-input stride (padding of 16 B .. 9.7 kB) changes nothing: no cache-set conflicts. All matrices,
   16-row blocks and input rows start on 128-byte lines; every load is a whole 16-byte word.
 * tensor cores are saturated from 8 warps per SM; the kernels run 16 (register-limited), which is enough.
@@ -179,7 +184,24 @@ One conversation is kept: the last one that got a reply. To branch, copy the dir
 Checked by answering three turns with the server killed and started between them: the same replies
 and the same cached-token counts as one server that stayed up (without `--page`; with a small `--page`
 budget the first reply already varies by a token between two runs of the same server, with or without
-`--persist`, because where rows are paged out depends on how the passes fall).
+`--persist`; probably because where rows are paged out depends on how the passes fall, not checked).
+
+### What paging would lose, measured on real attention
+
+`MUSE_ATT_DUMP` on a real 143k-token coding session held whole (8 tokens at its end, all 13 global
+blocks, 32 heads): 18% of the attention goes to the newest 2048 rows. Of the rest, rows that a window
+would have paged out (system message excluded) get
+
+| rows kept | attention on paged-out rows | heads with more than 20% there |
+|---|---|---|
+| newest 49k | 16.7% | 31% |
+| newest 98k | 5.2% | 3% |
+
+and it is concentrated: with 49k kept, the best 8 of 37 chunks of 2048 rows hold 58% of it; picking 8
+chunks by the mean score of their 16-row blocks (a query against block centroids, as HKV does) finds
+42%. So a small window costs a lot, a large one little, and recall driven by the model's own queries
+has a real but modest signal. Not built: with `--page 196608` this session pages nothing out. Worth
+another look when sessions pass 200k tokens. (One session, eight tokens: a direction, not a rate.)
 
 ### Traces and metrics (OpenTelemetry)
 
