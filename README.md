@@ -158,6 +158,29 @@ Kept from this round, bit-identical: activation bytes of one input contiguous pe
 one-tile-at-a-time kernel shape also for 17..32 inputs (32-token pass 68 -> 59 ms). Prefill on the real
 43k prompt 533 -> 563 tok/s.
 
+### A conversation that survives a restart: `--persist DIR`
+
+With `--serve --persist DIR` the server writes the state of the conversation to `DIR` after every
+reply and takes it up again when it starts: the next request continues from where the last one ended
+instead of reading the whole prompt again (0.3-0.7 s to load a 24k-token conversation; a 78k one would
+take 2.5 minutes to read).
+
+* `rows.bin`: the global blocks' keys and values, 13.3 kB per token. Only the rows written since the
+  last save are written again, so a turn costs what it added.
+* `windows.bin`, `snap-*.bin`: the local blocks' and the drafter's caches (127 MB each) where the
+  engine stands, after the prompt and after the system message. About 250 MB are written per reply.
+* `chunk-*.bin`: the chunks `--page` moved to host memory; `tokens.bin`, `meta.json`.
+
+While a save is being written the directory holds no valid state (`meta.json` is removed first and
+written last), so a crash in that window means reading the prompt again, never a wrong state. A
+directory saved with another model, `--ctx`, drafter, `MUSE_KV` or with / without `--page` is ignored.
+One conversation is kept: the last one that got a reply. To branch, copy the directory.
+
+Checked by answering three turns with the server killed and started between them: the same replies
+and the same cached-token counts as one server that stayed up (without `--page`; with a small `--page`
+budget the first reply already varies by a token between two runs of the same server, with or without
+`--persist`, because where rows are paged out depends on how the passes fall).
+
 ### Traces and metrics (OpenTelemetry)
 
 With `OTEL_EXPORTER_OTLP_ENDPOINT` set (plain http, e.g. `http://127.0.0.1:5080/api/default` for

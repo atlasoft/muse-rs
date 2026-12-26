@@ -55,6 +55,8 @@ struct Args {
     embed_dump: bool,
     /// rows of the global caches kept on the GPU after the system message (0: all of them)
     page: usize,
+    /// with --serve: directory the conversation is kept in between runs
+    persist: Option<String>,
     ids: bool,
     show_think: bool,
 }
@@ -90,6 +92,7 @@ fn parse() -> Result<Args> {
         embedder: None,
         embed_dump: false,
         page: 0,
+        persist: None,
         ids: false,
         show_think: true,
     };
@@ -132,6 +135,7 @@ fn parse() -> Result<Args> {
             "--embedder" => a.embedder = Some(v()?),
             "--embed-dump" => a.embed_dump = true,
             "--page" => a.page = v()?.parse()?,
+            "--persist" => a.persist = Some(v()?),
             "--gemmbench" => {
                 let r: usize = v()?.parse()?;
                 gpu::gemm_bench(r, v()?.parse()?)?;

@@ -55,6 +55,7 @@ const MAXB_DP: usize = 16;
 const STATE_MAGIC: &[u8; 8] = b"MUSEKV02";
 const CHUNK_MAGIC: &[u8; 8] = b"MUSECH01";
 const TAIL_MAGIC: &[u8; 8] = b"MUSETL01";
+const PERSIST_FORMAT: &str = "muse-state-dir-1";
 /// Cache rows moved per step when saving or restoring (through `rowbuf`).
 const SLAB_ROWS: usize = 8192;
 /// See `GpuEngine::snapshot`.
@@ -67,6 +68,13 @@ pub struct Snapshot {
     evicted: usize,
     epoch: usize,
     segs: Vec<Seg>,
+}
+fn chunk_uid() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
+    let _ = NEXT.compare_exchange(0, t | 1, Ordering::Relaxed, Ordering::Relaxed);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 /// Rows of the global caches that leave the GPU at a time.
 pub const PAGE_ROWS: usize = 2048;
@@ -82,6 +90,8 @@ struct Seg {
 /// Global-cache rows of `n` positions from `pos0` that were moved to host memory.
 pub struct PageChunk {
     pub id: usize,
+    /// names its file in a state directory (unique across runs)
+    uid: u64,
     pub pos0: usize,
     pub n: usize,
     kv: Vec<u8>,
@@ -355,6 +365,10 @@ pub struct GpuEngine<'a> {
     /// plain cache rows on their way to or from a file
     rowbuf: P,
     /// diagnostics: seconds until a pass's launches were all issued, seconds until it was done, passes
+    /// lowest row of the global caches written since the state directory was last saved, and the rows
+    /// that are right on disk (see `persist_save`)
+    dirty: std::cell::Cell<usize>,
+    persist_rows: usize,
     pub enq: (f64, f64, u64),
     pub fine: [f64; 13],
     pub fine_on: bool,
@@ -486,6 +500,8 @@ impl<'a> GpuEngine<'a> {
             hid: f(nff)?,
             att: dev_alloc(att_cap * 4)?,
             rowbuf: dev_alloc(SLAB_ROWS * 8 * 128 * 2)?,
+            dirty: std::cell::Cell::new(0),
+            persist_rows: 0,
             enq: (0.0, 0.0, 0),
             fine: [0.0; 13],
             fine_on: std::env::var("MUSE_FINE").is_ok(),
@@ -594,7 +610,11 @@ impl<'a> GpuEngine<'a> {
     pub fn page_bytes(&self) -> usize {
         self.page.chunks.iter().map(|c| c.kv.len()).sum()
     }
+    fn touch(&self, row: usize) {
+        self.dirty.set(self.dirty.get().min(row));
+    }
     fn move_rows(&self, src: usize, dst: usize, n: usize) {
+        self.touch(dst);
         for c in self.global_rows(0, 0) {
             // slab by slab through a buffer; from the far end when moving up, so nothing is overwritten
             // before it was read
@@ -611,6 +631,7 @@ impl<'a> GpuEngine<'a> {
     }
     /// Put plain rows (see `rows_dump`) at rows row0.. of the global caches.
     pub fn rows_load(&self, row0: usize, data: &[u8]) -> Result<()> {
+        self.touch(row0);
         self.restore_rows(&mut &data[..], &self.global_rows(row0, data.len() / (26 * 512)))
     }
     fn restore_windows(&mut self, s: &Snapshot) {
@@ -697,7 +718,7 @@ impl<'a> GpuEngine<'a> {
             let mut kv = Vec::with_capacity(take * 26 * 512);
             self.dump_rows(&mut kv, &self.global_rows(pin + freed, take))?;
             let pg = &mut self.page;
-            pg.chunks.push(PageChunk { id: pg.next_id, pos0: s.pos0, n: take, kv });
+            pg.chunks.push(PageChunk { id: pg.next_id, uid: chunk_uid(), pos0: s.pos0, n: take, kv });
             pg.next_id += 1;
             made += 1;
             let f = pg.segs.front_mut().unwrap();
@@ -786,7 +807,7 @@ impl<'a> GpuEngine<'a> {
                 let mut kv = Vec::with_capacity(n * 26 * 512);
                 self.dump_rows(&mut kv, &self.global_rows(row + off, n))?;
                 let pg = &mut self.page;
-                pg.chunks.push(PageChunk { id: pg.next_id, pos0: pos + off, n, kv });
+                pg.chunks.push(PageChunk { id: pg.next_id, uid: chunk_uid(), pos0: pos + off, n, kv });
                 pg.next_id += 1;
                 off += n;
             }
@@ -862,6 +883,7 @@ impl<'a> GpuEngine<'a> {
         self.page_room(n)?;
         // page_room may have made new chunks but removes none
         let k = self.page.chunks.iter().position(|c| c.id == id).unwrap();
+        self.touch(self.rows());
         self.restore_rows(&mut &self.page.chunks[k].kv[..], &self.global_rows(self.rows(), n))?;
         self.page.segs.push_back(Seg { rows: n, pos0, chunk: id });
         self.page.goff -= n;
@@ -943,14 +965,16 @@ impl<'a> GpuEngine<'a> {
         }
         // global blocks: the row of a position (see `Paging`)
         let gpos = self.rows();
+        self.touch(gpos);
         let cfg = &self.cfg;
         let (n, nff, qd, kd, hd, eps) = (cfg.n_embd, cfg.n_ff, cfg.qd(), cfg.kd(), cfg.head_dim, cfg.rms_eps);
         let pos = self.n_past;
         let mut prof = self.prof;
         let mut fine = [0f64; 13];
         let fon = self.fine_on;
+        #[allow(unused_assignments)]
         let mut tfine = Instant::now();
-        macro_rules! lf { ($i:expr) => { if fon { unsafe { ms_sync() }; let now = Instant::now(); fine[$i] += (now - tfine).as_secs_f64(); tfine = now; } } }
+        macro_rules! lf { ($i:expr) => { if fon { #[allow(unused_unsafe)] unsafe { ms_sync() }; let now = Instant::now(); fine[$i] += (now - tfine).as_secs_f64(); #[allow(unused_assignments)] { tfine = now; } } } }
         let t_pass = Instant::now();
         let mut t = Instant::now();
         self.trace.clear();
@@ -1312,6 +1336,7 @@ impl<'a> GpuEngine<'a> {
         if self.n_past + n > self.n_ctx {
             bail!("context of {} tokens exceeded", self.n_ctx);
         }
+        self.touch(self.rows());
         self.restore_rows(&mut f, &self.global_rows(self.n_past, n))?;
         self.n_past += n;
         Ok(true)
@@ -1352,6 +1377,7 @@ impl<'a> GpuEngine<'a> {
         if h != [s0 as u64, n as u64, self.has_drafter() as u64] {
             return Ok(false);
         }
+        self.touch(0);
         self.restore_rows(&mut f, &self.tail_rows(s0, n))?;
         self.n_past = n;
         if let Some(d) = self.drafter.as_mut() {
@@ -1416,12 +1442,210 @@ impl<'a> GpuEngine<'a> {
         let mut f = std::fs::File::open(path)?;
         f.seek(SeekFrom::Start(40 + 4 * n as u64))?;
         let mut f = std::io::BufReader::with_capacity(1 << 20, f);
+        self.touch(0);
         self.restore_rows(&mut f, &self.state_rows(n))?;
         self.n_past = n;
         if let Some(d) = self.drafter.as_mut() {
             d.n_inj = n;
         }
         Ok(())
+    }
+
+    /// Keep the context as it stands in `dir`, so that another run can go on from it (`persist_load`):
+    /// the global rows (only those written since the last save), the window caches, the paged-out chunks
+    /// and the tokens `toks` it stands after. `ident` names the model and settings; a directory with
+    /// another one is not loaded. While this writes, the directory holds no valid state.
+    /// `extra`: earlier snapshots of the same context (tokens they stand after) to keep as well.
+    pub fn persist_save(&mut self, dir: &str, toks: &[u32], ident: &str, extra: &[(usize, &Snapshot)]) -> Result<u64> {
+        use std::io::{Seek, SeekFrom, Write};
+        if self.drafter.as_ref().is_some_and(|d| d.n_inj != self.n_past) {
+            bail!("state can only be saved right after a pass");
+        }
+        std::fs::create_dir_all(dir)?;
+        let meta = format!("{dir}/meta.json");
+        let _ = std::fs::remove_file(&meta);
+        let (rows, ring) = (self.rows(), self.n_ctx);
+        let from = self.dirty.get().min(self.persist_rows).min(rows);
+        let mut written = 0u64;
+        {
+            let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(format!("{dir}/rows.bin"))?;
+            let mut f = std::io::BufWriter::with_capacity(1 << 22, f);
+            for (ci, c) in self.global_rows(from, rows - from).into_iter().enumerate() {
+                f.seek(SeekFrom::Start(((ci * ring + from) * 512) as u64))?;
+                written += self.dump_rows(&mut f, &[c])?;
+            }
+            f.flush()?;
+        }
+        let bufs = self.window_bufs();
+        {
+            let tmp = format!("{dir}/windows.bin.tmp");
+            let mut f = std::io::BufWriter::with_capacity(1 << 22, std::fs::File::create(&tmp)?);
+            let mut host = Vec::new();
+            for (b, n) in &bufs {
+                host.resize(*n, 0u8);
+                unsafe { ms_download(host.as_mut_ptr() as *mut c_void, *b, *n) };
+                f.write_all(&host)?;
+                written += *n as u64;
+            }
+            f.flush()?;
+            drop(f);
+            std::fs::rename(&tmp, format!("{dir}/windows.bin"))?;
+        }
+        check()?;
+        let mut names = std::collections::HashSet::new();
+        let mut snaps = Vec::new();
+        for (len, sn) in extra {
+            if *len > toks.len() || sn.bufs.len() != bufs.len() {
+                continue;
+            }
+            // named after the tokens it stands after: the one after the system message is written once
+            let h = toks[..*len].iter().fold(0xcbf29ce484222325u64, |h, t| (h ^ *t as u64).wrapping_mul(0x100000001b3));
+            let name = format!("snap-{len}-{h:016x}.bin");
+            let path = format!("{dir}/{name}");
+            if !std::path::Path::new(&path).exists() {
+                let mut f = std::io::BufWriter::with_capacity(1 << 22, std::fs::File::create(format!("{path}.tmp"))?);
+                let mut host = Vec::new();
+                for (b, (_, n)) in sn.bufs.iter().zip(&bufs) {
+                    host.resize(*n, 0u8);
+                    unsafe { ms_download(host.as_mut_ptr() as *mut c_void, *b, *n) };
+                    f.write_all(&host)?;
+                    written += *n as u64;
+                }
+                f.flush()?;
+                drop(f);
+                std::fs::rename(format!("{path}.tmp"), &path)?;
+            }
+            snaps.push(serde_json::json!({"file": name, "tokens": len, "pos": sn.pos, "goff": sn.goff, "evicted": sn.evicted}));
+            names.insert(name);
+        }
+        check()?;
+        for c in &self.page.chunks {
+            let name = format!("chunk-{:016x}.bin", c.uid);
+            let path = format!("{dir}/{name}");
+            if std::fs::metadata(&path).map_or(true, |m| m.len() != c.kv.len() as u64) {
+                std::fs::write(format!("{path}.tmp"), &c.kv)?;
+                std::fs::rename(format!("{path}.tmp"), &path)?;
+                written += c.kv.len() as u64;
+            }
+            names.insert(name);
+        }
+        for e in std::fs::read_dir(dir)?.flatten() {
+            let n = e.file_name().to_string_lossy().into_owned();
+            if (n.starts_with("chunk-") || n.starts_with("snap-")) && !names.contains(&n) {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+        std::fs::write(format!("{dir}/tokens.bin"), toks.iter().flat_map(|t| t.to_le_bytes()).collect::<Vec<u8>>())?;
+        let pg = &self.page;
+        let j = serde_json::json!({
+            "format": PERSIST_FORMAT, "ident": ident, "header": self.state_header(self.n_past).to_vec(), "n_ctx": self.n_ctx,
+            "q8": self.layers.iter().any(|l| l.q8 > 0), "rows": rows, "tokens": toks.len(), "windows": bufs.iter().map(|b| b.1).collect::<Vec<_>>(),
+            "paging": pg.budget > 0, "snaps": snaps, "pin": pg.pin, "goff": pg.goff, "evicted": pg.evicted, "next_id": pg.next_id,
+            "segs": pg.segs.iter().map(|x| (x.rows, x.pos0, if x.chunk == NO_CHUNK { -1 } else { x.chunk as i64 })).collect::<Vec<_>>(),
+            "chunks": pg.chunks.iter().map(|c| (format!("{:016x}", c.uid), c.id, c.pos0, c.n)).collect::<Vec<_>>(),
+        });
+        std::fs::write(format!("{meta}.tmp"), serde_json::to_vec_pretty(&j)?)?;
+        std::fs::rename(format!("{meta}.tmp"), &meta)?;
+        self.persist_rows = rows;
+        self.dirty.set(usize::MAX);
+        Ok(written)
+    }
+
+    /// Take up the context a state directory holds: the tokens it stands after and a snapshot there.
+    /// None (with the reason on stderr unless there is simply nothing): the engine is untouched.
+    pub fn persist_load(&mut self, dir: &str, ident: &str) -> Result<Option<Vec<(Vec<u32>, Snapshot)>>> {
+        use std::io::{Read, Seek, SeekFrom};
+        let Ok(text) = std::fs::read(format!("{dir}/meta.json")) else { return Ok(None) };
+        let j: serde_json::Value = serde_json::from_slice(&text)?;
+        let u = |k: &str| j[k].as_u64().unwrap_or(0) as usize;
+        let n_past = j["header"][0].as_u64().unwrap_or(0) as usize;
+        let bufs = self.window_bufs();
+        let why = if j["format"] != PERSIST_FORMAT {
+            "another format"
+        } else if j["ident"] != ident {
+            "another model or drafter"
+        } else if j["header"] != serde_json::json!(self.state_header(n_past).to_vec()) || u("n_ctx") != self.n_ctx || j["windows"] != serde_json::json!(bufs.iter().map(|b| b.1).collect::<Vec<_>>()) {
+            "another --ctx or window setting"
+        } else if j["q8"] != self.layers.iter().any(|l| l.q8 > 0) {
+            "another MUSE_KV setting"
+        } else if j["paging"] != (self.page.budget > 0) {
+            "saved with --page on and started without, or the other way round"
+        } else if u("rows") + MAXB > self.n_ctx {
+            "more rows than fit"
+        } else {
+            ""
+        };
+        if !why.is_empty() {
+            eprintln!("[state] {dir} is not used: {why}");
+            return Ok(None);
+        }
+        let tb = std::fs::read(format!("{dir}/tokens.bin"))?;
+        let toks: Vec<u32> = tb.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        if toks.len() != u("tokens") {
+            bail!("{dir}/tokens.bin does not match meta.json");
+        }
+        let mut chunks = Vec::new();
+        for c in j["chunks"].as_array().map_or(&[][..], |v| &v[..]) {
+            let (uid, n) = (u64::from_str_radix(c[0].as_str().unwrap_or(""), 16)?, c[3].as_u64().unwrap_or(0) as usize);
+            let kv = std::fs::read(format!("{dir}/chunk-{uid:016x}.bin"))?;
+            if kv.len() != n * 26 * 512 {
+                bail!("{dir}/chunk-{uid:016x}.bin has the wrong size");
+            }
+            chunks.push(PageChunk { id: c[1].as_u64().unwrap_or(0) as usize, uid, pos0: c[2].as_u64().unwrap_or(0) as usize, n, kv });
+        }
+        let (rows, ring) = (u("rows"), self.n_ctx);
+        {
+            let mut f = std::io::BufReader::with_capacity(1 << 22, std::fs::File::open(format!("{dir}/rows.bin"))?);
+            for (ci, c) in self.global_rows(0, rows).into_iter().enumerate() {
+                f.seek(SeekFrom::Start((ci * ring * 512) as u64))?;
+                self.restore_rows(&mut f, &[c])?;
+            }
+            let mut f = std::io::BufReader::with_capacity(1 << 22, std::fs::File::open(format!("{dir}/windows.bin"))?);
+            let mut host = Vec::new();
+            for (b, n) in &bufs {
+                host.resize(*n, 0u8);
+                f.read_exact(&mut host)?;
+                unsafe { ms_upload(*b, host.as_ptr() as *const c_void, *n) };
+            }
+        }
+        check()?;
+        let pg = &mut self.page;
+        (pg.pin, pg.goff, pg.evicted, pg.next_id) = (u("pin"), u("goff"), u("evicted"), u("next_id"));
+        pg.segs = j["segs"].as_array().map_or(&[][..], |v| &v[..]).iter().map(|x| Seg { rows: x[0].as_u64().unwrap_or(0) as usize, pos0: x[1].as_u64().unwrap_or(0) as usize, chunk: x[2].as_i64().map_or(NO_CHUNK, |c| if c < 0 { NO_CHUNK } else { c as usize }) }).collect();
+        pg.chunks = chunks;
+        self.n_past = n_past;
+        (self.floor_local, self.floor_global, self.floor_draft) = (0, 0, 0);
+        if let Some(d) = self.drafter.as_mut() {
+            d.n_inj = n_past;
+        }
+        if self.rows() != rows {
+            bail!("{dir}/meta.json is inconsistent ({} rows expected, {rows} saved)", self.rows());
+        }
+        self.persist_rows = rows;
+        self.dirty.set(usize::MAX);
+        let mut out = Vec::new();
+        for x in j["snaps"].as_array().map_or(&[][..], |v| &v[..]) {
+            let g = |k: &str| x[k].as_u64().unwrap_or(0) as usize;
+            let Ok(f) = std::fs::File::open(format!("{dir}/{}", x["file"].as_str().unwrap_or(""))) else { continue };
+            let mut f = std::io::BufReader::with_capacity(1 << 22, f);
+            let mut sn = Snapshot { pos: g("pos"), goff: g("goff"), evicted: g("evicted"), epoch: self.page.epoch, ..Default::default() };
+            let mut host = Vec::new();
+            for (_, n) in &bufs {
+                host.resize(*n, 0u8);
+                f.read_exact(&mut host)?;
+                let b = dev_alloc(*n)?;
+                unsafe { ms_upload(b, host.as_ptr() as *const c_void, *n) };
+                sn.bufs.push(b);
+            }
+            if g("tokens") <= toks.len() {
+                out.push((toks[..g("tokens")].to_vec(), sn));
+            }
+        }
+        check()?;
+        let mut s = Snapshot::default();
+        self.snapshot(&mut s)?;
+        out.push((toks, s));
+        Ok(Some(out))
     }
 
     /// The caches that only hold a window (local blocks, drafter) with their sizes in bytes.

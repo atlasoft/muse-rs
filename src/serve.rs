@@ -413,6 +413,8 @@ struct Server<'e, 'g> {
     log_dir: Option<String>,
     /// what the last request was like, for its trace
     last: Value,
+    /// --persist: the directory and what names model and settings in it
+    persist: Option<(String, String)>,
 }
 
 impl Server<'_, '_> {
@@ -555,6 +557,10 @@ impl Server<'_, '_> {
                 self.pages.vecs.clear();
             } else {
                 self.e.page_keep_in()?;
+                if self.pages.vecs.len() < self.e.page.chunks.len() {
+                    // chunks that came with a state directory have no embeddings yet
+                    self.pages.index(self.e, self.tk, &a, &ids, delta)?;
+                }
                 self.pages.recall(self.e, self.tk, &a, &ids[start..])?;
             }
         }
@@ -591,6 +597,21 @@ impl Server<'_, '_> {
         }
         if a.page > 0 && n_keep == 0 {
             self.pages.index(self.e, self.tk, &a, &[&ids[..], &st.held[..]].concat(), delta)?;
+        }
+        if let (Some((dir, ident)), true) = (&self.persist, n_keep == 0 && !st.held.is_empty()) {
+            // what the next request of this conversation continues from, kept for the next run too; with
+            // the snapshots after the system message and after the prompt (a client that sends the reply
+            // back changed continues from there)
+            let t0 = Instant::now();
+            let toks = [&ids[..], &st.held[..]].concat();
+            let extra: Vec<(usize, &gpu::Snapshot)> = self.cache.snaps.iter().filter(|(t, sn)| (t.len() == ids.len() || t.len() == sys_end) && toks[..t.len()] == t[..] && self.e.snapshot_ok(sn)).map(|(t, sn)| (t.len(), sn)).collect();
+            match self.e.persist_save(dir, &toks, ident, &extra) {
+                Ok(bytes) => {
+                    eprintln!("[state] {} tokens kept in {dir} ({:.0} MB written in {:.2}s)", toks.len(), bytes as f64 / 1e6, t0.elapsed().as_secs_f64());
+                    crate::otel::span("persist_save", t0, json!({"tokens": toks.len(), "bytes": bytes}));
+                }
+                Err(err) => eprintln!("[state] not saved: {err:#}"),
+            }
         }
         // the token that ends the turn is not written out; put it back so the last message counts as whole
         let raw = String::from_utf8_lossy(&sink.raw).into_owned() + if st.finished { "<|eot|>" } else { "" };
@@ -700,7 +721,22 @@ pub fn run(e: &mut gpu::GpuEngine, tk: &tok::Tokenizer, a: &Args) -> Result<()> 
         std::fs::create_dir_all(d)?;
     }
     eprintln!("[serve] http://127.0.0.1:{port}/v1/chat/completions (model \"{MODEL_NAME}\", context {} tokens)", a.ctx);
-    let mut srv = Server { e, tk, base: a, cache: Cache::default(), pages: PageIndex::default(), log_dir, last: Value::Null };
+    let persist = a.persist.clone().map(|d| (d, format!("{} ({} bytes), drafter {}", a.model, std::fs::metadata(&a.model).map_or(0, |m| m.len()), e.has_drafter())));
+    let mut srv = Server { e, tk, base: a, cache: Cache::default(), pages: PageIndex::default(), log_dir, last: Value::Null, persist };
+    if let Some((dir, ident)) = &srv.persist {
+        let t0 = Instant::now();
+        match srv.e.persist_load(dir, ident) {
+            Ok(Some(snaps)) => {
+                eprintln!("[state] conversation of {} tokens taken up from {dir} in {:.2}s ({} snapshots)", snaps.last().map_or(0, |x| x.0.len()), t0.elapsed().as_secs_f64(), snaps.len());
+                srv.cache.snaps.extend(snaps);
+            }
+            Ok(None) => eprintln!("[state] the conversation will be kept in {dir}"),
+            Err(err) => {
+                eprintln!("[state] {dir} could not be loaded ({err:#}); starting empty");
+                srv.e.truncate(0);
+            }
+        }
+    }
     if crate::otel::init() {
         eprintln!("[otel] traces and metrics go to {}", std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT").unwrap_or_default());
     }
