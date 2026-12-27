@@ -195,6 +195,14 @@ impl Gguf {
     pub fn has(&self, name: &str) -> bool {
         self.tensors.contains_key(name)
     }
+    /// Keep a tensor's pages in RAM (mlock on its part of the mapping). For tables that are looked up by
+    /// row while decoding: a row whose page the kernel dropped costs a disk read in the middle of a pass.
+    pub fn pin(&self, name: &str) -> Result<bool> {
+        let b = self.bytes(name)?;
+        let a0 = b.as_ptr() as usize & !4095;
+        let len = (b.as_ptr() as usize + b.len() - a0 + 4095) & !4095;
+        Ok(unsafe { libc::mlock(a0 as *const libc::c_void, len.min(self.map.as_ptr() as usize + self.map.len() - a0)) } == 0)
+    }
     pub fn bytes(&self, name: &str) -> Result<&[u8]> {
         let t = self.t(name)?;
         if t.off + t.nbytes > self.map.len() {

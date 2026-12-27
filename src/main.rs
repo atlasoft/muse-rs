@@ -322,13 +322,13 @@ fn pass_cost(nb: usize, mma_min: usize) -> f32 {
         // plain kernel: every input is a separate dot product
         if nb == 1 { 29.0 } else { 22.0 + 6.7 * n }
     } else if nb == 1 {
-        29.6
+        27.7
     } else if nb <= 8 {
-        31.6 + 0.17 * n
+        30.2 + 0.17 * n
     } else if nb <= 16 {
-        38.5 + 0.13 * n
+        31.6 + 0.47 * n
     } else {
-        34.0 + 1.32 * n
+        19.0 + 1.26 * n
     }
 }
 
@@ -590,6 +590,8 @@ fn generate(e: &mut gpu::GpuEngine, tk: &tok::Tokenizer, a: &Args, ids: &[u32], 
     let t1 = Instant::now();
     let mut lat = Vec::new();
     let (mut cycles, mut drafted, mut accepted, mut reused) = (0usize, 0usize, 0usize, 0usize);
+    // seconds in verification passes, in whole cycles
+    let mut cyc = (0.0f64, 0.0f64);
     let tail_on = std::env::var("MUSE_TAIL_STAT").is_ok();
     let mut tail_pending: Option<(Vec<u32>, bool)> = None;
     // rejections whose tail could be compared, tail tokens right in a row, tails right to the end of
@@ -609,6 +611,7 @@ fn generate(e: &mut gpu::GpuEngine, tk: &tok::Tokenizer, a: &Args, ids: &[u32], 
         // drafts of the last block that were not verified yet and still continue the accepted text
         let mut carry: Vec<(u32, Vec<(u32, f32)>)> = Vec::new();
         let carry_on = std::env::var("MUSE_CARRY").map_or(false, |v| v == "1");
+        let (mut pos_n, mut pos_ok) = ([0usize; 32], [0usize; 32]);
 
         'gen: loop {
             n_out += 1;
@@ -650,6 +653,7 @@ fn generate(e: &mut gpu::GpuEngine, tk: &tok::Tokenizer, a: &Args, ids: &[u32], 
             toks.extend(drafts[..best_k].iter().map(|d| d.0));
             let tv = Instant::now();
             e.step_batch(&toks, toks.len())?;
+            cyc.0 += tv.elapsed().as_secs_f64();
             let over = (tv.elapsed().as_secs_f32() * 1e3 - pass_cost(toks.len(), e.mma_min())) / toks.len() as f32;
             hist += 0.1 * (over.clamp(0.0, 10.0) - hist);
             let mut acc = 0;
@@ -662,6 +666,8 @@ fn generate(e: &mut gpu::GpuEngine, tk: &tok::Tokenizer, a: &Args, ids: &[u32], 
                 let (x, q) = (toks[acc + 1], &drafts[acc].1);
                 let (px, qx) = (prob(&p, x), if a.temp > 0.0 { prob(q, x) } else { 1.0 });
                 let ok = px >= qx || rng.f() * qx < px;
+                pos_ok[acc.min(31)] += ok as usize;
+                pos_n[acc.min(31)] += 1;
                 // acceptance model conf^calib, one likelihood-gradient step per verified draft
                 let lc = conf[acc].clamp(1e-3, 0.999).ln();
                 let pa = (calib * lc).exp();
@@ -723,7 +729,12 @@ fn generate(e: &mut gpu::GpuEngine, tk: &tok::Tokenizer, a: &Args, ids: &[u32], 
             drafted += toks.len() - 1;
             accepted += acc;
             last = next;
+            cyc.1 += ts.elapsed().as_secs_f64();
             lat.push(ts.elapsed().as_secs_f64() / (acc + 1) as f64);
+        }
+        if std::env::var("MUSE_CYC").is_ok() {
+            let l: Vec<String> = (0..32).filter(|i| pos_n[*i] > 0).map(|i| format!("{}:{}/{}", i + 1, pos_ok[i], pos_n[i])).collect();
+            eprintln!("[positions] accepted/verified by draft position: {}", l.join(" "));
         }
     } else {
         while n_out < a.n && e.room() > 0 {
@@ -763,6 +774,11 @@ fn generate(e: &mut gpu::GpuEngine, tk: &tok::Tokenizer, a: &Args, ids: &[u32], 
     }
     if cycles > 0 {
         let p = e.dprof;
+        if std::env::var("MUSE_CYC").is_ok() {
+            let c = 1e3 / cycles as f64;
+            eprintln!("[cycle] {:.2} ms: draft {:.2} (embedding rows {:.2}), select {:.2}, verify {:.2} (embedding rows {:.2}), rest {:.2}",
+                cyc.1 * c, p.draft * c, p.emb[0] * c, p.walk * c, cyc.0 * c, p.emb[1] * c, (cyc.1 - cyc.0 - p.draft - p.walk) * c);
+        }
         if a.profile {
             let m = 1e3 / p.n.max(1) as f64;
             eprintln!(

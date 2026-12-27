@@ -289,7 +289,7 @@ Cost of one pass over the model with logits for every position (`--bench`):
 
 | tokens in the pass | 1 | 2 | 4 | 8 | 16 | 32 | 64 |
 |---|---|---|---|---|---|---|---|
-| ms | 29.1 | 32.0 | 32.2 | 32.4 | 41.5 | 80.8 | 118 |
+| ms | 27.7 | 30.4 | 30.8 | 31.6 | 39.2 | 59.8 | 99.7 |
 
 A pass reads all 14.3 GiB of weights, which takes about 29 ms at the card's memory bandwidth, so
 single-stream decode without a drafter stays near 34 tok/s. Up to 8 tokens ride along for 3 ms more;
@@ -342,6 +342,27 @@ One cycle is about 7 ms of drafting (16-token block) plus a 32 to 40 ms verifica
 **On the CPU** the drafter is not usable on this machine: `examples/cpubench.rs` measures a lower bound
 (integer dot products of one FFN matrix on 24 cores, scales left out) that extrapolates to 128 ms for the
 five blocks plus 71 ms for the output head, against 7 ms on the GPU and 30 to 40 ms for a target pass.
+
+**Selector on the GPU.** The pairwise term used to be looked up on the CPU from the mapped drafter file
+(240 rows of `selector_successor` per block). Whenever those pages were not in RAM this cost 4 to 10 ms a
+block, more than the draft pass itself; on a machine under memory pressure that is most first touches.
+Both tables (206 MB) now sit in VRAM and `k_pair` computes the scores of every pair of neighbouring
+candidates (15 x 16 x 16 sums of 256, same order and rounding as before: checked bit for bit), the walk
+on the CPU only indexes that table. The token embedding table is locked in RAM (`mlock`) for the same
+reason. One real turn, first run after start: 222 tok/s before, 286 after (264 before with warm pages).
+
+**What limits the drafter** (`MUSE_CYC=1` prints the cycle's parts and acceptance by draft position): on
+a hard coding turn a draft is right about 75% of the time at every position of the block (80% at the
+first, no decay along it), on an easy one 99%. A cycle is 41 ms there: draft 6.8, verification 34.8.
+The draft pass has a floor of 5.8 ms whatever the block size (3.4 ms of it is reading its weights and
+the output head). Tried to get more accepted tokens per cycle, measured, not kept:
+
+* a second block chained behind a confident first one (31 drafts in one verification): its first token is
+  right 5 times of 18, because it sees the first block through the drafter's own states, not the target's;
+* a second draft pass with the first drafts written in instead of masks: 2.62 accepted per cycle against 2.87;
+* drafter activations in f32 instead of int8: 59% of drafts accepted against 57%, the same within noise;
+* sharpening or flattening the selector distribution at temperature 1: the chance to keep a draft moves
+  by 0.003 at the best exponent (1.2); it is calibrated as it is.
 
 Tried and off by default (`MUSE_CARRY=1`): when everything verified is accepted, reuse the unverified
 rest of the block instead of drafting again. Neutral within noise on five prompts.

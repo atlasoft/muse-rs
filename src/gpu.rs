@@ -43,6 +43,7 @@ extern "C" {
     fn ms_dconv(inp: P, dyn_: P, base: P, out: P, side: i32, add: i32, n: i32, gs: i32, nb: i32);
     fn ms_topk(l: P, ids: P, vals: P, nv: i32, k: i32, nb: i32);
     fn ms_feat(x: P, feat: P, k: i32, nk: i32, n: i32, nb: i32);
+    fn ms_pair(pred: P, succ: P, gate: P, ids: P, last: i32, out: P, k: i32, rank: i32, nb: i32);
 }
 
 const ACT_NONE: i32 = 0;
@@ -191,6 +192,12 @@ fn dev_f32(v: &[f32]) -> Result<P> {
     Ok(p)
 }
 /// Upload a small float tensor as half precision.
+fn dev_bytes(v: &[u8]) -> Result<P> {
+    let p = dev_alloc(v.len())?;
+    unsafe { ms_upload(p, v.as_ptr() as *const c_void, v.len()) };
+    check()?;
+    Ok(p)
+}
 fn dev_f16(v: &[f32]) -> Result<P> {
     let h: Vec<u16> = v.iter().map(|x| crate::gguf::f32_to_f16(*x)).collect();
     let p = dev_alloc(h.len() * 2)?;
@@ -292,13 +299,16 @@ struct DLayer {
 
 /// DFlash-2 drafter: a non-causal block model over [last token, mask x (block - 1)] that attends keys and
 /// values built from the target's hidden states, plus a pairwise selector over the top-k candidates.
-struct Drafter<'a> {
-    g: &'a Gguf,
+struct Drafter {
     layers: Vec<DLayer>,
     fc: Mat,
     enc_norm: P,
     out_norm: P,
     sel_hidden: P,
+    /// selector_predecessor / selector_successor: [vocabulary][rank] bf16, and the pair scores of a block
+    sel_pred: P,
+    sel_succ: P,
+    pair: P,
     xt: P,
     top_id: P,
     top_val: P,
@@ -332,12 +342,8 @@ pub struct DraftProf {
     /// with --profile: [embed + upload, attention halves, ffn halves, head, top-k + gate + download] seconds
     pub sect: [f64; 5],
     pub n: u64,
-}
-
-fn bf16_row(b: &[u8], row: usize, n: usize, out: &mut [f32]) {
-    for (o, c) in out.iter_mut().zip(b[row * n * 2..(row + 1) * n * 2].chunks_exact(2)) {
-        *o = f32::from_bits((u16::from_le_bytes([c[0], c[1]]) as u32) << 16);
-    }
+    /// seconds spent reading embedding rows from the model file: in drafts, in target passes
+    pub emb: [f64; 2],
 }
 
 pub struct GpuEngine<'a> {
@@ -398,7 +404,7 @@ pub struct GpuEngine<'a> {
     pub profile: bool,
     pub prof: Prof,
     pub weight_bytes: usize,
-    drafter: Option<Drafter<'a>>,
+    drafter: Option<Drafter>,
     pub dprof: DraftProf,
     /// > 0: passes return only the top-k logits of each position (`cands_at`), selected on the GPU
     pub topk: usize,
@@ -473,6 +479,10 @@ impl<'a> GpuEngine<'a> {
             }
         }
         let output = upload_mat(g, &["output.weight".to_string()], &mut bytes)?;
+        // token embeddings are read by row from the mapped file on every pass
+        if !g.pin("token_embd.weight")? {
+            eprintln!("[gpu] token embeddings could not be locked in RAM (ulimit -l); cold rows will be read from disk");
+        }
         let nv = cfg.n_vocab;
         let f = |nf: usize| dev_alloc(nf * 4 * MAXB);
         // attention scratch: records of 2080 floats per (input, key/value head, part), at most
@@ -984,6 +994,7 @@ impl<'a> GpuEngine<'a> {
                 emb.row(*tok as usize, std::slice::from_raw_parts_mut(self.io_emb.add(i * n), n));
                 std::slice::from_raw_parts_mut(self.io_rope.add(i * hd), hd).copy_from_slice(&rope_table(pos + i, hd, cfg.rope_base));
             }
+            self.dprof.emb[1] += t.elapsed().as_secs_f64();
             ms_upload_async(self.xin, self.io_emb as *const c_void, nb * n * 4);
             ms_upload_async(self.rope, self.io_rope as *const c_void, nb * hd * 4);
             // residual = rms_norm(embedding), no weight
@@ -1183,12 +1194,14 @@ impl<'a> GpuEngine<'a> {
         }
         let nt = target_layers.len();
         let d = Drafter {
-            g: dg,
             layers,
             fc: upload_mat(dg, &["fc.weight".to_string()], &mut bytes)?,
             enc_norm: dev_f32(&dg.f32s("enc.output_norm.weight")?)?,
             out_norm: dev_f32(&dg.f32s("output_norm.weight")?)?,
             sel_hidden: dev_f16(&dg.f32s("selector_hidden.weight")?)?,
+            sel_pred: dev_bytes(dg.bytes("selector_predecessor.weight")?)?,
+            sel_succ: dev_bytes(dg.bytes("selector_successor.weight")?)?,
+            pair: dev_alloc(16 * 16 * 16 * 4)?,
             xt: dev_alloc(n * 16 * 2)?,
             top_id: dev_alloc(16 * 16 * 4)?,
             top_val: dev_alloc(16 * 16 * 4)?,
@@ -1796,6 +1809,7 @@ impl<'a> GpuEngine<'a> {
                 }
                 std::slice::from_raw_parts_mut(self.io_rope.add(i * hd), hd).copy_from_slice(&rope_table(pos + i, hd, d.rope_base));
             }
+            self.dprof.emb[0] += t0.elapsed().as_secs_f64();
             ms_upload(d.dx, self.io_emb as *const c_void, nb * n * 4);
             ms_upload(self.rope, self.io_rope as *const c_void, nb * hd * 4);
             let prof = self.profile;
@@ -1847,38 +1861,28 @@ impl<'a> GpuEngine<'a> {
         }
         // selector inputs: top-k candidates and the gate of every position
         let (k, rank) = (d.top_k, d.rank);
-        let (mut ids, mut vals, mut gates) = (vec![0i32; nb * k], vec![0.0f32; nb * k], vec![0.0f32; nb * rank]);
+        // the pair scores of neighbouring candidates are computed on the GPU, where the selector tables
+        // live: looked up from the model file they cost up to 10 ms a block whenever its pages were cold
+        let (mut ids, mut vals, mut pair) = (vec![0i32; nb * k], vec![0.0f32; nb * k], vec![0.0f32; (nb - 1) * k * k]);
         unsafe {
             ms_topk(self.logits, d.top_id, d.top_val, nv as i32, k as i32, nbi);
             ms_h_gemm(d.sel_hidden, self.cur_f, d.xt, d.gate, rank as i32, ni, nbi);
+            ms_pair(d.sel_pred, d.sel_succ, d.gate, d.top_id, last as i32, d.pair, k as i32, rank as i32, nbi);
             ms_download(ids.as_mut_ptr() as *mut c_void, d.top_id, nb * k * 4);
             ms_download(vals.as_mut_ptr() as *mut c_void, d.top_val, nb * k * 4);
-            ms_download(gates.as_mut_ptr() as *mut c_void, d.gate, nb * rank * 4);
+            ms_download(pair.as_mut_ptr() as *mut c_void, d.pair, (nb - 1) * k * k * 4);
         }
         check()?;
         let t1 = Instant::now();
-        let per: Vec<(Vec<(u32, f32)>, &[f32])> = (1..nb)
-            .map(|i| ((0..k).map(|j| (ids[i * k + j] as u32, vals[i * k + j])).collect(), &gates[i * rank..(i + 1) * rank]))
-            .collect();
-        let (pb, sb) = (d.g.bytes("selector_predecessor.weight")?, d.g.bytes("selector_successor.weight")?);
-        let (mut pe, mut se) = (vec![0.0f32; rank], vec![0.0f32; rank]);
-        let mut prev = last;
+        // index of the token chosen at the previous position among that position's candidates
+        let mut prev = 0;
         let mut out = Vec::with_capacity(nb - 1);
-        for (cands, gate) in &per {
-            bf16_row(pb, prev as usize, rank, &mut pe);
-            for (p, g) in pe.iter_mut().zip(gate.iter()) {
-                *p *= g;
-            }
-            let scores: Vec<f32> = cands
-                .iter()
-                .map(|(id, unary)| {
-                    bf16_row(sb, *id as usize, rank, &mut se);
-                    unary + se.iter().zip(&pe).map(|(a, b)| a * b).sum::<f32>()
-                })
-                .collect();
+        for i in 1..nb {
+            let row = &pair[((i - 1) * k + prev) * k..][..k];
+            let scores: Vec<f32> = (0..k).map(|j| vals[i * k + j] + row[j]).collect();
             let best = scores.iter().enumerate().fold(0, |b, (i, v)| if *v > scores[b] { i } else { b });
             let tq = if temp > 0.0 { temp } else { 1.0 };
-            let mut q: Vec<(u32, f32)> = cands.iter().zip(&scores).map(|(c, v)| (c.0, ((v - scores[best]) / tq).exp())).collect();
+            let mut q: Vec<(u32, f32)> = (0..k).map(|j| (ids[i * k + j] as u32, ((scores[j] - scores[best]) / tq).exp())).collect();
             let z: f32 = q.iter().map(|c| c.1).sum();
             q.iter_mut().for_each(|c| c.1 /= z);
             let mut pick = best;
@@ -1892,8 +1896,8 @@ impl<'a> GpuEngine<'a> {
                     }
                 }
             }
-            prev = q[pick].0;
-            out.push((prev, q));
+            prev = pick;
+            out.push((q[pick].0, q));
         }
         self.dprof.draft += (t1 - t0).as_secs_f64();
         self.dprof.walk += t1.elapsed().as_secs_f64();

@@ -947,6 +947,21 @@ __global__ void k_dconv(const float* __restrict__ in, const float* __restrict__ 
     else out[(size_t)t * n + d] = v;
 }
 
+// Pairwise selector term of the drafter for every pair of candidates of neighbouring positions:
+// out[i - 1][a][b] = sum_r succ[ids[i][b]][r] * (pred[p][r] * gate[i][r]), p = ids[i - 1][a] (i == 1: `last`).
+// pred, succ: bf16 rows of `rank`. One thread per pair, summed in index order without contraction, so the
+// values are the ones the walk used to compute on the CPU from the model file.
+__global__ void k_pair(const uint16_t* __restrict__ pred, const uint16_t* __restrict__ succ, const float* __restrict__ gate,
+                       const int* __restrict__ ids, int last, float* __restrict__ out, int k, int rank) {
+    const int i = blockIdx.x + 1, a = threadIdx.x / k, b = threadIdx.x % k;
+    const uint16_t* pe = pred + (size_t)(i == 1 ? last : ids[(i - 1) * k + a]) * rank;
+    const uint16_t* se = succ + (size_t)ids[i * k + b] * rank;
+    const float* g = gate + (size_t)i * rank;
+    float acc = 0.0f;
+    for (int r = 0; r < rank; r++)
+        acc = __fadd_rn(acc, __fmul_rn(__uint_as_float((uint32_t)se[r] << 16), __fmul_rn(__uint_as_float((uint32_t)pe[r] << 16), g[r])));
+    out[((size_t)(i - 1) * k + a) * k + b] = acc;
+}
 // Top-k of each row of l[nb][nv], descending; ties go to the lower index. Two stages so the scan uses the
 // whole GPU: the top k of every chunk of TKC values, then the top k among a row's chunk winners.
 // k_topk: block (c, row) scans values [c * chunk, (c + 1) * chunk) of the row's n (k rounds of arg-max
@@ -1067,11 +1082,9 @@ int ms_igemm(const uint8_t* nib, const uint8_t* meta, const int8_t* xi, const fl
     if (nb <= 8) {
         if (spw == 2) GO(2, 1);
         else GO(1, 1);
-    } else if (nb <= 16) {
-        if (spw == 2) GO(2, 2);
-        else GO(1, 2);
     } else {
-        // also for 17..32 inputs: one tile at a time streams the activations better than four at once
+        // 9..64 inputs: one tile at a time. It streams the activations better than four tiles at once
+        // and is also faster than two at once (16-token pass 42.5 -> 39.2 ms)
         GO(2, 8);
     }
 #undef GO
@@ -1315,6 +1328,9 @@ void ms_topk(const float* l, int* ids, float* vals, int nv, int k, int nb) {
     }
     k_topk<256><<<dim3(nch, nb), 256>>>(l, nullptr, ci, cv, nv, TKC, k);
     k_topk<1024><<<dim3(1, nb), 1024>>>(cv, ci, ids, vals, nch * k, nch * k, k);
+}
+void ms_pair(const uint16_t* pred, const uint16_t* succ, const float* gate, const int* ids, int last, float* out, int k, int rank, int nb) {
+    if (nb > 1) k_pair<<<nb - 1, k * k>>>(pred, succ, gate, ids, last, out, k, rank);
 }
 void ms_feat(const float* x, float* feat, int k, int nk, int n, int nb) { k_feat<<<dim3((n + 255) / 256, nb), 256>>>(x, feat, k, nk, n); }
 
