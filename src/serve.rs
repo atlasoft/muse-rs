@@ -740,8 +740,24 @@ pub fn run(e: &mut gpu::GpuEngine, tk: &tok::Tokenizer, a: &Args) -> Result<()> 
     if crate::otel::init() {
         eprintln!("[otel] traces and metrics go to {}", std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT").unwrap_or_default());
     }
-    for (n, s) in l.incoming().enumerate() {
-        let Ok(mut s) = s else { continue };
+    // every address has its own accepting thread; the requests are still served one at a time
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut ls = vec![l];
+    for addr in &a.bind {
+        ls.push(TcpListener::bind((addr.as_str(), port)).with_context(|| format!("cannot listen on {addr}:{port}"))?);
+        eprintln!("[serve] also listening on {addr}:{port}");
+    }
+    for l in ls {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            for s in l.incoming().flatten() {
+                if tx.send(s).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    for (n, mut s) in rx.into_iter().enumerate() {
         if let Err(err) = srv.handle(&mut s, n) {
             eprintln!("[serve] {err:#}");
         }

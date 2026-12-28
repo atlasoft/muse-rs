@@ -898,8 +898,9 @@ __global__ void k_f2h_t(const float* __restrict__ x, __half* __restrict__ xt, in
     if (j < n) xt[(size_t)j * 16 + tok] = __float2half(x[(size_t)tok * n + j]);
 }
 
-// y[b][rows] = W[rows][cols] x, W in half precision (row major), x as written by k_f2h_t, up to 16 inputs.
+// y[b][rows] = W[rows][cols] x, W in half precision, x as written by k_f2h_t, up to 16 inputs.
 // Tensor cores, no unpacking: a block owns 16 rows, its HSEG warps each take a slice of the columns.
+// W is stored tile by tile ([rows / 16][cols / 16][16][16], see dev_f16_tiled), so a warp reads one contiguous run.
 #define HSEG 8
 __global__ void k_h_gemm(const __half* __restrict__ W, const __half* __restrict__ xt, float* __restrict__ y, int rows, int cols, int nb) {
     using namespace nvcuda;
@@ -913,7 +914,7 @@ __global__ void k_h_gemm(const __half* __restrict__ W, const __half* __restrict_
     const __half* w0 = W + (size_t)blockIdx.x * 16 * cols;
     const int e = (warp + 1) * nt / HSEG;
     for (int k = warp * nt / HSEG; k < e; k++) {
-        wmma::load_matrix_sync(fa, w0 + k * 16, cols);
+        wmma::load_matrix_sync(fa, w0 + (size_t)k * 256, 16);
         wmma::load_matrix_sync(fb, xt + (size_t)k * 256, 16);
         wmma::mma_sync(fc, fa, fb, fc);
     }

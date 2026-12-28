@@ -19,6 +19,8 @@ const DEFAULT_MODEL: &str = "/opt/models/muse-glimmer/Muse-Glimmer-1.5-30B-INT4-
 struct Args {
     /// --serve PORT: keep the model loaded and answer chat requests over HTTP
     serve: Option<u16>,
+    /// more addresses the server listens on besides 127.0.0.1 (there is no authentication)
+    bind: Vec<String>,
     /// the server's requests: tool definitions for the system message, the name of the first tool, and the
     /// rendered messages that replace the single user turn
     tool_defs: Option<String>,
@@ -38,6 +40,9 @@ struct Args {
     verify: usize,
     act: i32,
     nll: bool,
+    /// write drafter training records of the prompt (a logged session) to this file
+    dumpdraft: Option<String>,
+    dump_step: usize,
     selfcheck: usize,
     draft: Option<String>,
     draft_len: usize,
@@ -77,6 +82,8 @@ fn parse() -> Result<Args> {
         verify: 0,
         act: 1,
         nll: false,
+        dumpdraft: None,
+        dump_step: 4,
         selfcheck: 0,
         draft: Some(DEFAULT_DRAFT.to_string()).filter(|p| std::path::Path::new(p).exists()),
         draft_len: 0,
@@ -85,6 +92,7 @@ fn parse() -> Result<Args> {
         state: None,
         chunks: None,
         serve: None,
+        bind: Vec::new(),
         tool_defs: None,
         first_tool: None,
         turns: None,
@@ -121,6 +129,8 @@ fn parse() -> Result<Args> {
                 }
             }
             "--nll" => a.nll = true,
+            "--dumpdraft" => a.dumpdraft = Some(v()?),
+            "--dump-step" => a.dump_step = v()?.parse()?,
             "--bench" => a.bench = true,
             "--draft" => a.draft = Some(v()?),
             "--no-draft" => a.draft = None,
@@ -131,6 +141,7 @@ fn parse() -> Result<Args> {
             "--state" => a.state = Some(v()?),
             "--chunks" => a.chunks = Some(v()?),
             "--serve" => a.serve = Some(v()?.parse()?),
+            "--bind" => a.bind.push(v()?),
             "--retrieve" => a.retrieve = v()?.parse()?,
             "--embedder" => a.embedder = Some(v()?),
             "--embed-dump" => a.embed_dump = true,
@@ -612,6 +623,8 @@ fn generate(e: &mut gpu::GpuEngine, tk: &tok::Tokenizer, a: &Args, ids: &[u32], 
         let mut carry: Vec<(u32, Vec<(u32, f32)>)> = Vec::new();
         let carry_on = std::env::var("MUSE_CARRY").map_or(false, |v| v == "1");
         let (mut pos_n, mut pos_ok) = ([0usize; 32], [0usize; 32]);
+        // MUSE_CYC: cycles by drafted block size and by drafts verified
+        let (mut blk_h, mut k_h) = ([0usize; 17], [0usize; 17]);
 
         'gen: loop {
             n_out += 1;
@@ -625,6 +638,7 @@ fn generate(e: &mut gpu::GpuEngine, tk: &tok::Tokenizer, a: &Args, ids: &[u32], 
             let ts = Instant::now();
             let n = e.n_past;
             let block = if a.draft_len > 0 { a.draft_len + 1 } else { ((2.0 * ema_k).ceil() as usize + 3).clamp(4, e.draft_block()) };
+            blk_h[block.min(16)] += 1;
             let drafts = if carry.is_empty() {
                 let d = e.draft(last, a.temp, block, &mut || rng.f())?;
                 dcost += 0.1 * (ts.elapsed().as_secs_f32() * 1e3 - dcost);
@@ -649,6 +663,7 @@ fn generate(e: &mut gpu::GpuEngine, tk: &tok::Tokenizer, a: &Args, ids: &[u32], 
                 best_k = a.draft_len.min(kmax);
             }
             ema_k += 0.2 * (if best_k == kmax { 1.5 * best_k as f32 + 1.0 } else { best_k as f32 } - ema_k);
+            k_h[best_k.min(16)] += 1;
             let mut toks = vec![last];
             toks.extend(drafts[..best_k].iter().map(|d| d.0));
             let tv = Instant::now();
@@ -735,6 +750,8 @@ fn generate(e: &mut gpu::GpuEngine, tk: &tok::Tokenizer, a: &Args, ids: &[u32], 
         if std::env::var("MUSE_CYC").is_ok() {
             let l: Vec<String> = (0..32).filter(|i| pos_n[*i] > 0).map(|i| format!("{}:{}/{}", i + 1, pos_ok[i], pos_n[i])).collect();
             eprintln!("[positions] accepted/verified by draft position: {}", l.join(" "));
+            let h = |v: &[usize]| (0..17).filter(|i| v[*i] > 0).map(|i| format!("{i}:{}", v[i])).collect::<Vec<_>>().join(" ");
+            eprintln!("[blocks] cycles by block size: {}; by drafts verified: {}", h(&blk_h), h(&k_h));
         }
     } else {
         while n_out < a.n && e.room() > 0 {
@@ -1011,6 +1028,68 @@ fn main() -> Result<()> {
         return Ok(());
     }
     e.topk = if a.temp <= 0.0 { 1 } else if a.top_k == 0 || a.top_k > gpu::TOPK_MAX { gpu::TOPK_MAX } else { a.top_k };
+    if let Some(path) = &a.dumpdraft {
+        // Replay a logged session and, every `dump_step` tokens inside the model's own messages, record
+        // what the drafter produced there and what the model really wrote next. Record: position, last
+        // token, P labels, P x 16 candidate ids, P x 16 logits, P free-running picks, P x n_embd f16 states.
+        const P: usize = 8;
+        let dg = dg.as_ref().ok_or_else(|| anyhow::anyhow!("--dumpdraft needs the drafter"))?;
+        let dir = std::path::Path::new(path).parent().unwrap();
+        if !dir.join("sel_pred.bf16").exists() {
+            std::fs::write(dir.join("sel_pred.bf16"), dg.bytes("selector_predecessor.weight")?)?;
+            std::fs::write(dir.join("sel_succ.bf16"), dg.bytes("selector_successor.weight")?)?;
+            let h = dg.f32s("selector_hidden.weight")?;
+            std::fs::write(dir.join("sel_hidden.f32"), unsafe { std::slice::from_raw_parts(h.as_ptr() as *const u8, h.len() * 4) })?;
+        }
+        let (st, msg, eot, eom) = (tk.id("<|start|>").unwrap(), tk.id("<|message|>").unwrap(), tk.id("<|eot|>").unwrap(), tk.id("<|eom|>").unwrap());
+        // gen[i]: token i was written by the model (body of an assistant message and the token that ends it)
+        let mut gen = vec![false; ids.len()];
+        let (mut i, mut on) = (0, false);
+        while i < ids.len() {
+            if ids[i] == st {
+                let j = (i + 1..ids.len()).find(|j| ids[*j] == msg).unwrap_or(ids.len());
+                let head: Vec<u8> = ids[i + 1..j].iter().flat_map(|t| tk.bytes(*t)).collect();
+                on = head.starts_with(b"assistant");
+                i = j + 1;
+                continue;
+            }
+            gen[i] = on;
+            if ids[i] == eot || ids[i] == eom {
+                on = false;
+            }
+            i += 1;
+        }
+        let anchor = |n: usize| n >= 64 && n % a.dump_step == 0 && n + P < ids.len() && gen[n + 1..=n + P].iter().all(|g| *g);
+        let mut f = std::io::BufWriter::new(std::fs::File::create(path)?);
+        let (t0, mut i, mut recs) = (Instant::now(), 0usize, 0usize);
+        e.draft_restart(0);
+        while i + P < ids.len() {
+            let stop = (i + 1..=i + e.max_pass().min(64)).find(|n| anchor(*n)).unwrap_or(i + e.max_pass().min(64)).min(ids.len());
+            e.step_batch(&ids[i..stop], 0)?;
+            e.draft_inject(i, stop - i)?;
+            i = stop;
+            if anchor(i) {
+                let picks = e.draft(ids[i], 0.0, 16, &mut || 0.0)?;
+                let (h, ci, cv) = e.draft_feats(P + 1)?;
+                let n = h.len() / (P + 1);
+                let mut rec: Vec<u8> = Vec::with_capacity(P * n * 2 + 1024);
+                rec.extend((i as u32).to_le_bytes());
+                rec.extend(ids[i].to_le_bytes());
+                ids[i + 1..=i + P].iter().for_each(|t| rec.extend(t.to_le_bytes()));
+                ci[16..].iter().for_each(|t| rec.extend(t.to_le_bytes()));
+                cv[16..].iter().for_each(|t| rec.extend(t.to_le_bytes()));
+                (0..P).for_each(|k| rec.extend(picks.get(k).map_or(u32::MAX, |x| x.0).to_le_bytes()));
+                h[n..].iter().for_each(|x| rec.extend(gguf::f32_to_f16(*x).to_le_bytes()));
+                f.write_all(&rec)?;
+                recs += 1;
+                if recs % 1000 == 0 {
+                    eprintln!("[dump] {recs} records, token {i} of {} ({:.0}s)", ids.len(), t0.elapsed().as_secs_f64());
+                }
+            }
+        }
+        eprintln!("[dump] {recs} records of {} bytes in {path} ({:.0}s)", 16 + P * 4 * (2 + 32) + P * e.cfg.n_embd * 2 - 8, t0.elapsed().as_secs_f64());
+        return Ok(());
+    }
     if a.bench {
         // milliseconds of a pass of nb tokens with logits for every position, after the prompt
         for (i, t) in ids.iter().enumerate().take(64) {

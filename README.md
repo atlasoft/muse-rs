@@ -364,6 +364,18 @@ the output head). Tried to get more accepted tokens per cycle, measured, not kep
 * sharpening or flattening the selector distribution at temperature 1: the chance to keep a draft moves
   by 0.003 at the best exponent (1.2); it is calibrated as it is.
 
+**Where the draft pass goes** (16 drafts, 6.4 ms): feed-forward 2.5 ms, output head 1.6, attention 1.0,
+convolution projections 0.4, selector 0.2. All of it is reading weights at the card's memory bandwidth.
+The projections (ten 1664 x 6656 half matrices) are stored tile by tile, in the order the kernel reads
+them: read row-major they took 0.80 ms, each warp pulling 32 bytes from 16 distant rows per step. Same
+sums, same drafts. Measured and not kept:
+
+* a short draft vocabulary (the first 65,536 ids plus the tokens of the context): a third of the head to
+  read, about 1 ms, but 1% fewer accepted drafts on two logged sessions (0.6% of the right tokens are
+  outside it), so under 2% net;
+* drafting 8 tokens instead of 16 while cycles verify 7 or fewer (101 of 112 on the hard turn): the cycle
+  drops from 40.3 to 39.2 ms and the rare long accepted runs it misses cost as much (88.6 against 87.9 tok/s).
+
 Tried and off by default (`MUSE_CARRY=1`): when everything verified is accepted, reuse the unverified
 rest of the block instead of drafting again. Neutral within noise on five prompts.
 

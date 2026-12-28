@@ -198,18 +198,35 @@ fn dev_bytes(v: &[u8]) -> Result<P> {
     check()?;
     Ok(p)
 }
-fn dev_f16(v: &[f32]) -> Result<P> {
-    let h: Vec<u16> = v.iter().map(|x| crate::gguf::f32_to_f16(*x)).collect();
+const _: () = assert!(RING_PAD % 16 == 0);
+
+fn off(p: P, floats: usize) -> P {
+    unsafe { (p as *mut f32).add(floats) as P }
+}
+
+/// A [rows][cols] matrix as halves in the order k_h_gemm reads it: [rows / 16][cols / 16][16][16].
+fn dev_f16_tiled(v: &[f32], cols: usize) -> Result<P> {
+    let rows = v.len() / cols;
+    if v.len() != rows * cols || rows % 16 != 0 || cols % 16 != 0 {
+        bail!("projection of {} values and {cols} columns cannot be tiled", v.len());
+    }
+    let mut h = vec![0u16; v.len()];
+    let mut o = 0;
+    for rb in 0..rows / 16 {
+        for k in 0..cols / 16 {
+            for r in 0..16 {
+                for c in 0..16 {
+                    h[o] = crate::gguf::f32_to_f16(v[(rb * 16 + r) * cols + k * 16 + c]);
+                    o += 1;
+                }
+            }
+        }
+    }
     let p = dev_alloc(h.len() * 2)?;
     unsafe { ms_upload(p, h.as_ptr() as *const c_void, h.len() * 2) };
     check()?;
     Ok(p)
 }
-fn off(p: P, floats: usize) -> P {
-    unsafe { (p as *mut f32).add(floats) as P }
-}
-
-const _: () = assert!(RING_PAD % 16 == 0);
 
 /// A Q4_K matrix (or several stacked row-wise) in VRAM.
 #[derive(Clone, Copy)]
@@ -1176,7 +1193,7 @@ impl<'a> GpuEngine<'a> {
             layers.push(DLayer {
                 attn_norm: fv(&nm("attn_norm"))?,
                 attn_base: fv(&format!("blk.{il}.attn_conv_base"))?,
-                attn_proj: dev_f16(&dg.f32s(&nm("attn_conv_proj"))?)?,
+                attn_proj: dev_f16_tiled(&dg.f32s(&nm("attn_conv_proj"))?, n)?,
                 qkv,
                 kv,
                 qn: fv(&nm("attn_q_norm"))?,
@@ -1184,7 +1201,7 @@ impl<'a> GpuEngine<'a> {
                 wo: upload_mat(dg, &[nm("attn_output")], &mut bytes)?,
                 ffn_norm: fv(&nm("ffn_norm"))?,
                 ffn_base: fv(&format!("blk.{il}.ffn_conv_base"))?,
-                ffn_proj: dev_f16(&dg.f32s(&nm("ffn_conv_proj"))?)?,
+                ffn_proj: dev_f16_tiled(&dg.f32s(&nm("ffn_conv_proj"))?, n)?,
                 up: upload_mat(dg, &[nm("ffn_up")], &mut bytes)?,
                 gate: upload_mat(dg, &[nm("ffn_gate")], &mut bytes)?,
                 down: upload_mat(dg, &[nm("ffn_down")], &mut bytes)?,
@@ -1198,7 +1215,7 @@ impl<'a> GpuEngine<'a> {
             fc: upload_mat(dg, &["fc.weight".to_string()], &mut bytes)?,
             enc_norm: dev_f32(&dg.f32s("enc.output_norm.weight")?)?,
             out_norm: dev_f32(&dg.f32s("output_norm.weight")?)?,
-            sel_hidden: dev_f16(&dg.f32s("selector_hidden.weight")?)?,
+            sel_hidden: dev_f16_tiled(&dg.f32s("selector_hidden.weight")?, n)?,
             sel_pred: dev_bytes(dg.bytes("selector_predecessor.weight")?)?,
             sel_succ: dev_bytes(dg.bytes("selector_successor.weight")?)?,
             pair: dev_alloc(16 * 16 * 16 * 4)?,
@@ -1776,6 +1793,21 @@ impl<'a> GpuEngine<'a> {
         self.dprof.inject += t0.elapsed().as_secs_f64();
         self.drafter.as_mut().unwrap().n_inj = pos0 + count;
         check()
+    }
+
+    /// After `draft`: the normalised final states of the block's first `rows` positions and their top-k
+    /// candidates (ids, logits), as the selector saw them. For `--dumpdraft`.
+    pub fn draft_feats(&self, rows: usize) -> Result<(Vec<f32>, Vec<i32>, Vec<f32>)> {
+        let Some(d) = &self.drafter else { bail!("no drafter") };
+        let (n, k) = (self.cfg.n_embd, d.top_k);
+        let (mut h, mut ids, mut vals) = (vec![0.0f32; rows * n], vec![0i32; rows * k], vec![0.0f32; rows * k]);
+        unsafe {
+            ms_download(h.as_mut_ptr() as *mut c_void, self.cur_f, rows * n * 4);
+            ms_download(ids.as_mut_ptr() as *mut c_void, d.top_id, rows * k * 4);
+            ms_download(vals.as_mut_ptr() as *mut c_void, d.top_val, rows * k * 4);
+        }
+        check()?;
+        Ok((h, ids, vals))
     }
 
     /// Draft the tokens that follow `last` (the token at position n_past, not yet seen by the target).
