@@ -12,8 +12,12 @@ use anyhow::{bail, Result};
 use std::io::Write;
 use std::time::Instant;
 
-const DEFAULT_DRAFT: &str = "/opt/models/muse-glimmer/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf";
-const DEFAULT_MODEL: &str = "/opt/models/muse-glimmer/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf";
+const DEFAULT_DRAFT: &str = "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf";
+const DEFAULT_MODEL: &str = "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf";
+/// A default file: in the directory $MUSE_MODELS, or `models` in the working directory.
+fn default_path(file: &str) -> String {
+    format!("{}/{file}", std::env::var("MUSE_MODELS").unwrap_or_else(|_| "models".to_string()))
+}
 
 #[derive(Clone)]
 struct Args {
@@ -68,7 +72,7 @@ struct Args {
 
 fn parse() -> Result<Args> {
     let mut a = Args {
-        model: DEFAULT_MODEL.into(),
+        model: default_path(DEFAULT_MODEL),
         prompt: "Hello! Who are you?".into(),
         system: None,
         effort: "low".into(),
@@ -85,7 +89,7 @@ fn parse() -> Result<Args> {
         dumpdraft: None,
         dump_step: 4,
         selfcheck: 0,
-        draft: Some(DEFAULT_DRAFT.to_string()).filter(|p| std::path::Path::new(p).exists()),
+        draft: Some(default_path(DEFAULT_DRAFT)).filter(|p| std::path::Path::new(p).exists()),
         draft_len: 0,
         bench: false,
         profile: false,

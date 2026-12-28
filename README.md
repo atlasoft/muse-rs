@@ -13,9 +13,10 @@ cargo build --release
 ./target/release/muse --no-draft -p "..."                        # without the drafter
 ```
 
-Files (default paths, from `meta-models/Muse-Glimmer-1.5-30B-GGUF`):
-`/opt/models/muse-glimmer/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` (14.6 GiB) and
-`/opt/models/muse-glimmer/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` (1.75 GiB, used when present).
+Files, from `meta-models/Muse-Glimmer-1.5-30B-GGUF`, looked for in `$MUSE_MODELS` (default: `models/` in
+the working directory) unless `-m` / `--draft` name them:
+`Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` (14.6 GiB) and
+`dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` (1.75 GiB, used when present).
 Everything sits in VRAM: 14.3 GiB of model weights, 1.4 GiB of drafter, about 6.5 GiB left for caches.
 
 ## Measured (A5000, int8 activations, machine shared with other work)
@@ -154,7 +155,7 @@ Of a 64-token pass (99 ms) 84% is the integer weight kernel, attention 2%, the s
   both miss L1 at the same moment and both go to L2. The minimum term through pre-summed digits
   (bit-identical in passes of 7 and 12) makes a 64-token pass slower, 99 -> 117 ms, as the ablation
   said it would on its own. Halving the fetches for real needs 32 rows in one warp's registers, which
-  do not fit (64 running sums). Left as it is; `~/.cache/muse-rs/backup/kernels.v17-*.cu` has the code;
+  do not fit (64 running sums). Left as it is;
 * the per-input stride (padding of 16 B .. 9.7 kB) changes nothing: no cache-set conflicts. All matrices,
   16-row blocks and input rows start on 128-byte lines; every load is a whole 16-byte word.
 * tensor cores are saturated from 8 warps per SM; the kernels run 16 (register-limited), which is enough.
