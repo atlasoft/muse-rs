@@ -497,7 +497,9 @@ impl Server<'_, '_> {
             }
         }
         if self.cache.sys.len() > SYS_KEPT {
-            self.cache.sys.remove(0);
+            // its device buffers go back to the pool: dropped, they would stay allocated
+            let old = self.cache.sys.remove(0);
+            self.cache.spare.push(old.2);
         }
         // the engine's position of prompt token 0 (not 0 after a swap: positions keep their numbers)
         let delta = if start > 0 { self.e.n_past - start } else { 0 };
@@ -580,7 +582,7 @@ impl Server<'_, '_> {
             if pos == sys_end && e.rows() == pos && !cache.sys.iter().any(|x| x.0[..] == ids[..pos]) {
                 // kept apart from the snapshots above: with its rows in host memory this system message
                 // can be put back whatever was read in between
-                let mut sn = gpu::Snapshot::default();
+                let mut sn = cache.spare.pop().unwrap_or_default();
                 e.snapshot(&mut sn)?;
                 cache.sys.push((ids[..pos].to_vec(), e.rows_dump(0, pos)?, sn));
             }
