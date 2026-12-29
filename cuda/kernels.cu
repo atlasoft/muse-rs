@@ -213,9 +213,14 @@ __global__ void k_prep(const float* __restrict__ x, const float* __restrict__ g,
 // tig * 64 + t * 8 + i * 4 + byte. The kernel's time goes with the number of loads, not with the products.
 #define XT_COLS 65536
 static int8_t* g_xt = nullptr;
+// xg (qmode 1, for the 2-bit kernel): the sum of every 16 activations as two bytes, sum = 16 * hi + lo
+// (lo 0..15), so that one integer MMA gives a block's min term: per input and 256-block, [4 lane groups]
+// {lo of groups 4 tig .. 4 tig + 3, hi of the same}.
+static int8_t* g_xg = nullptr;
 // Second half of the preparation: one warp per 32 values (blockIdx.y = input).
 __global__ void k_quant(const float* __restrict__ xf, const float* __restrict__ gmax, int8_t* __restrict__ xi,
-                        float* __restrict__ sxf, float* __restrict__ sxi, float* __restrict__ xs, int qmode, int n, int8_t* __restrict__ xt) {
+                        float* __restrict__ sxf, float* __restrict__ sxi, float* __restrict__ xs, int qmode, int n, int8_t* __restrict__ xt,
+                        int8_t* __restrict__ xg) {
     const int tok = blockIdx.y, lane = threadIdx.x & 31;
     const int b = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
     if (b >= (n >> 5)) return;
@@ -233,7 +238,14 @@ __global__ void k_quant(const float* __restrict__ xf, const float* __restrict__ 
     if (xt) xt[(size_t)tok * n + (b >> 3) * 256 + ((b & 7) >> 1) * 64 + ((lane >> 2) & 3) * 16 + (b & 1) * 8 + (lane >> 4) * 4 + (lane & 3)] = (int8_t)q;
     const float sf = warp_sum(v);
     int si = q;
-    for (int o = 16; o > 0; o >>= 1) si += __shfl_xor_sync(0xffffffffu, si, o);
+    for (int o = 8; o > 0; o >>= 1) si += __shfl_xor_sync(0xffffffffu, si, o);
+    if (xg && !(lane & 15)) {
+        const int gq = (b & 7) * 2 + (lane >> 4);
+        int8_t* e = xg + (size_t)tok * (n >> 3) + (b >> 3) * 32 + (gq >> 2) * 8 + (gq & 3);
+        e[0] = (int8_t)(si & 15);
+        e[4] = (int8_t)(si >> 4);
+    }
+    si += __shfl_xor_sync(0xffffffffu, si, 16);
     if (lane == 0) {
         const size_t bi = (size_t)tok * (n >> 5) + b;
         sxf[bi] = sf;
@@ -380,6 +392,154 @@ __global__ void k_q4k_imma(const uint8_t* __restrict__ nib, const uint8_t* __res
                             sub_acc<ABL>(I1, I2, sub_ops(W[j], 0, 2 * j, sw, nw), X.x, X.y);
                             sub_acc<ABL>(I1, I2, sub_ops(W[j], 1, 2 * j + 1, sw, nw), X.z, X.w);
                         }
+                        blk_add(yf[g], I1, I2, h0, h1);
+                    }
+                }
+            }
+        }
+        // pair sums: the even range stores, the odd one adds (another warp when SPW == 1)
+#pragma unroll
+        for (int g = 0; g < NT; g++)
+#pragma unroll
+            for (int i = 0; i < 4; i++)
+                if (!(seg & 1)) C[seg >> 1][g][lane * 4 + i] = yf[g][i];
+        if (SPW == 1) __syncthreads();
+#pragma unroll
+        for (int g = 0; g < NT; g++)
+#pragma unroll
+            for (int i = 0; i < 4; i++)
+                if (seg & 1) C[seg >> 1][g][lane * 4 + i] = __fadd_rn(C[seg >> 1][g][lane * 4 + i], yf[g][i]);
+    }
+    __syncthreads();
+    if (warp) return;
+    const int row0 = blockIdx.x * 16 + gid;
+#pragma unroll
+    for (int g = 0; g < NT; g++) {
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+            const int n = g * 8 + tig * 2 + (i & 1);
+            if (n < nb) {
+                const int row = row0 + 8 * (i >> 1);
+                float v = 0.0f;
+#pragma unroll
+                for (int ww = 0; ww < NSEG / 2; ww++) v = __fadd_rn(v, C[ww][g][lane * 4 + i]);
+                y[(size_t)n * rows + row] = apply_act(__fmul_rn(v, xs[(size_t)n * nsx]), act, row);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The same kernel for Q2_K matrices (2-bit weights, sixteen 16-weight groups per 256-block, each with a
+// 4-bit scale and a 4-bit min). nib [rows/16][cols/256][32 lanes][32]: a lane's two 16-byte words hold
+// four sub-blocks each, two bits per weight; meta as for Q4_K, but a scale / min byte holds the two groups
+// of a 32-weight sub-block (low nibble: the first 16 weights). An operand register covers one row and one
+// group, so the weights are multiplied by their scale in the register (3 * 15 fits a byte) and the
+// tensor core sums scale * q * x over the whole block.
+// ---------------------------------------------------------------------------
+struct SubOps2 {
+    uint32_t a0, a1, a2, a3;
+};
+__device__ __forceinline__ SubOps2 sub_ops2(const uint4 W, int t, const uint32_t sw[2][2]) {
+    SubOps2 o;
+    const int sh = 8 * (t & 3), wd = t >> 2, f = 2 * (t & 3);
+    const uint32_t s0 = (sw[0][wd] >> sh) & 255, s1 = (sw[1][wd] >> sh) & 255;
+    o.a0 = ((W.x >> f) & 0x03030303u) * (s0 & 15);
+    o.a1 = ((W.z >> f) & 0x03030303u) * (s1 & 15);
+    o.a2 = ((W.y >> f) & 0x03030303u) * (s0 >> 4);
+    o.a3 = ((W.w >> f) & 0x03030303u) * (s1 >> 4);
+    return o;
+}
+__device__ __forceinline__ void sub_acc2(int* I1, const SubOps2& o, uint32_t b0, uint32_t b1) {
+    imma(I1, o.a0, o.a1, o.a2, o.a3, b0, b1, I1);
+}
+// The mins of the lane's four groups (4 tig .. 4 tig + 3) of one row, a byte each.
+__device__ __forceinline__ uint32_t min_word(const uint32_t nw[2], int tig) {
+    const uint32_t x = (nw[tig >> 1] >> (16 * (tig & 1))) & 0xFFFFu;
+    return (x & 0xFu) | ((x & 0xF0u) << 4) | ((x & 0xF00u) << 8) | ((x & 0xF000u) << 12);
+}
+// I2 = sum over the block's 16 groups of min * sum(x): weights 0..15 of the product are min * lo,
+// weights 16..31 are (16 * min) * hi.
+__device__ __forceinline__ void min_acc2(int* I2, uint32_t m0, uint32_t m1, uint2 G) {
+    const int zero[4] = {0, 0, 0, 0};
+    imma(I2, m0, m1, m0 << 4, m1 << 4, G.x, G.y, zero);
+}
+template <int SPW, int NT, int ABL = 0>
+__global__ void k_q2k_imma(const uint8_t* __restrict__ nib, const uint8_t* __restrict__ meta,
+                           const int8_t* __restrict__ xi, const int8_t* __restrict__ xg, const float* __restrict__ xs,
+                           float* __restrict__ y, int rows, int cols, int act, int nb, int xstride) {
+    __shared__ float C[NSEG / 2][NT][128];
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int gid = lane >> 2, tig = lane & 3;
+    const int nsb = cols >> 8, nsx = cols >> 5;
+    const uint4* wbase = (const uint4*)(nib + ((size_t)blockIdx.x * nsb * 32 + lane) * 32);
+    const uint32_t* mbase = (const uint32_t*)(meta + ((size_t)blockIdx.x * nsb * 8 + gid) * 40);
+    // word offset of input g * 8 + gid of tile g. Inputs past nb read input 0 instead (their results are
+    // never stored): the same bytes as a live input, so they cost no extra cache.
+    // (xi here is the copy in lane order, see k_quant: 16-byte words, 4 per 256-block and lane)
+    const uint4* xp = (const uint4*)xi + tig;
+    size_t xo[NT];
+#pragma unroll
+    for (int g = 0; g < NT; g++) xo[g] = (size_t)(g * 8 + gid < nb ? g * 8 + gid : 0) * xstride;
+    const uint2* gp = (const uint2*)xg + tig;
+    for (int seg = warp * SPW; seg < (warp + 1) * SPW; seg++) {
+        float yf[NT][4];
+#pragma unroll
+        for (int g = 0; g < NT; g++)
+#pragma unroll
+            for (int i = 0; i < 4; i++) yf[g][i] = 0.0f;
+        const int sb_end = (seg + 1) * nsb / NSEG;
+        for (int sb = seg * nsb / NSEG; sb < sb_end; sb++) {
+            const uint4* wp = (ABL & 2) ? (const uint4*)(nib + lane * 32) : wbase + (size_t)sb * 64;
+            const uint32_t* mw = (ABL & 2) ? (const uint32_t*)(meta + gid * 40) : mbase + (size_t)sb * 80;
+            const uint32_t h0 = mw[0], h1 = mw[5];
+            const uint32_t sw[2][2] = {{mw[1], mw[2]}, {mw[6], mw[7]}};
+            const uint32_t nw[2][2] = {{mw[3], mw[4]}, {mw[8], mw[9]}};
+            const uint32_t m0 = min_word(nw[0], tig), m1 = min_word(nw[1], tig);
+            // the group sums of input g * 8 + gid: xstride / 4 words of 8 bytes per input, 4 per block
+            const uint2* gb = gp + (size_t)sb * 4;
+            // 32 / 64: only every 2nd / 4th block streams the activations (what 32 / 64 rows per load would fetch)
+            const bool xl1 = (ABL & 1) || ((ABL & 32) && (blockIdx.x & 1)) || ((ABL & 64) && (blockIdx.x & 3));
+            const uint4* xb = xl1 ? xp : xp + (size_t)sb * 16;
+            if (NT <= 4) {
+                // every sub-block against all input tiles: the operands are built once
+                int I1[NT][4], I2[NT][4];
+#pragma unroll
+                for (int g = 0; g < NT; g++)
+#pragma unroll
+                    for (int i = 0; i < 4; i++) I1[g][i] = I2[g][i] = 0;
+#pragma unroll
+                for (int j = 0; j < 4; j++) {
+                    const uint4 Wj = wp[j >> 1];
+                    const SubOps2 o0 = sub_ops2(Wj, 2 * j, sw), o1 = sub_ops2(Wj, 2 * j + 1, sw);
+#pragma unroll
+                    for (int g = 0; g < NT; g++)
+                        if (g * 8 < nb) {
+                            const uint4 X = (ABL & 4) ? make_uint4(lane + sb, j, g, 7u) : xb[xo[g] + j * 4];
+                            sub_acc2(I1[g], o0, X.x, X.y);
+                            sub_acc2(I1[g], o1, X.z, X.w);
+                        }
+                }
+#pragma unroll
+                for (int g = 0; g < NT; g++)
+                    if (g * 8 < nb) {
+                        min_acc2(I2[g], m0, m1, gb[xo[g] / 4]);
+                        blk_add(yf[g], I1[g], I2[g], h0, h1);
+                    }
+            } else {
+                // more tiles than registers allow at once: one tile at a time over the block's weights
+                const uint4 W[2] = {wp[0], wp[1]};
+#pragma unroll
+                for (int g = 0; g < NT; g++) {
+                    if (g * 8 < nb) {
+                        int I1[4] = {0, 0, 0, 0}, I2[4] = {0, 0, 0, 0};
+#pragma unroll
+                        for (int j = 0; j < 4; j++) {
+                            const uint4 X = (ABL & 4) ? make_uint4(lane + sb, j, g, 7u) : xb[xo[g] + j * 4];
+                            sub_acc2(I1, sub_ops2(W[j >> 1], 2 * j, sw), X.x, X.y);
+                            sub_acc2(I1, sub_ops2(W[j >> 1], 2 * j + 1, sw), X.z, X.w);
+                        }
+                        min_acc2(I2, m0, m1, gb[xo[g] / 4]);
                         blk_add(yf[g], I1, I2, h0, h1);
                     }
                 }
@@ -1068,16 +1228,31 @@ int ms_imma_setup(int min_nb) {
     CK(cudaMemcpy(&res, ok, sizeof(int), cudaMemcpyDeviceToHost));
     CK(cudaFree(ok));
     if (res && !g_xt) CK(cudaMalloc(&g_xt, (size_t)64 * XT_COLS));
+    if (res && !g_xg) CK(cudaMalloc(&g_xg, (size_t)64 * XT_COLS / 8));
     if (res) g_imma_min = min_nb;
     return res;
 }
 static int g_imma_spw = 0; // 0: by pass size
+static int g_q2_nt = 8;
+void ms_set_q2_nt(int n) { g_q2_nt = n; }
 void ms_set_imma_seg(int n) { g_imma_spw = n == 8 ? 2 : n == 16 ? 1 : 0; }
 // Integer tensor-core path; returns 0 when it does not apply.
 int ms_igemm(const uint8_t* nib, const uint8_t* meta, const int8_t* xi, const float* xs,
-             float* y, int rows, int cols, int act, int nb) {
+             float* y, int rows, int cols, int act, int nb, int bits) {
     if (g_qmode != 1 || !g_imma_min || nb < g_imma_min || (rows & 15) || (cols & 255) || !g_xt || cols > XT_COLS) return 0;
 #define GO(SPW, NT) k_q4k_imma<SPW, NT><<<rows / 16, NSEG / SPW * 32>>>(nib, meta, g_xt, xs, y, rows, cols, act, nb, cols >> 4)
+    if (bits == 2) {
+        const int spw2 = g_imma_spw ? g_imma_spw : 2;
+#define GO2(SPW, NT) k_q2k_imma<SPW, NT><<<rows / 16, NSEG / SPW * 32>>>(nib, meta, g_xt, g_xg, xs, y, rows, cols, act, nb, cols >> 4)
+        // one tile at a time is the fastest shape at every size here (1 input 0.086 ms against 0.091)
+        if (g_q2_nt == 1 && nb <= 8) {
+            if (spw2 == 2) GO2(2, 1);
+            else GO2(1, 1);
+        } else GO2(2, 8);
+#undef GO2
+        CK(cudaGetLastError());
+        return 1;
+    }
     // same sums whatever the shape; these are the fastest measured for each size
     const int spw = g_imma_spw ? g_imma_spw : (nb == 1 ? 1 : 2);
     if (nb <= 8) {
@@ -1097,7 +1272,8 @@ void ms_prep(const float* x, const float* g, const float* w, int norm, float eps
              float* xs, float* gmax, int n, int nb) {
     k_prep<<<nb, 1024>>>(x, g, w, norm, eps, xf, xi ? gmax : nullptr, n);
     if (!xi) return;
-    k_quant<<<dim3(((n >> 5) + 7) / 8, nb), 256>>>(xf, gmax, xi, sxf, sxi, xs, g_qmode ? g_qmode : 2, n, g_qmode == 1 && !(n & 255) && n <= XT_COLS ? g_xt : nullptr);
+    k_quant<<<dim3(((n >> 5) + 7) / 8, nb), 256>>>(xf, gmax, xi, sxf, sxi, xs, g_qmode ? g_qmode : 2, n, g_qmode == 1 && !(n & 255) && n <= XT_COLS ? g_xt : nullptr,
+                                                     g_qmode == 1 && !(n & 255) && n <= XT_COLS ? g_xg : nullptr);
 }
 // The inputs are the buffers ms_prep wrote (xf/sxf used in f32 mode, xi/sxq/xs in int8 modes).
 void ms_gemv(const uint8_t* nib, const uint8_t* meta, const uint8_t* nib2, const uint8_t* meta2,
@@ -1251,6 +1427,31 @@ void ms_gemm_bench(int rows, int cols, int nb, int reps) {
         printf("  %s%s%s%s %.3f", abl == 0 ? "real" : "", abl & 1 ? "act0 " : abl & 32 ? "act1/2 " : abl & 64 ? "act1/4 " : "", "", abl & 8 ? "nomin" : "", best);
     }
     printf("\n");
+    {
+        // the 2-bit kernel on the same shape (half the weight bytes), in each of its shapes
+        int8_t* xg;
+        CK(cudaMalloc(&xg, (size_t)64 * cols / 8)); CK(cudaMemset(xg, 1, (size_t)64 * cols / 8));
+        printf("  2-bit kernel (%.0f MB):", (wn / 2 + mn) * 1e-6);
+        for (int nt : {1, 2, 4, 8}) {
+            if (nt * 8 < nb && nt != 8) continue;
+            double best = 1e9;
+            for (int r = 0; r < reps + 1; r++) {
+                CK(cudaDeviceSynchronize());
+                struct timespec t0, t1;
+                clock_gettime(CLOCK_MONOTONIC, &t0);
+#define G2(SPW, NT) k_q2k_imma<SPW, NT><<<rows / 16, NSEG / SPW * 32>>>(nib, meta, xt, xg, xs, y, rows, cols, 0, nb, cols >> 4)
+                if (nt == 1) G2(2, 1); else if (nt == 2) G2(2, 2); else if (nt == 4) G2(2, 4); else G2(2, 8);
+#undef G2
+                CK(cudaDeviceSynchronize());
+                clock_gettime(CLOCK_MONOTONIC, &t1);
+                const double ms = (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) * 1e-6;
+                if (r > 0 && ms < best) best = ms;
+            }
+            printf("  NT=%d %.3f", nt, best);
+        }
+        printf("\n");
+        cudaFree(xg);
+    }
     cudaFree(nib); cudaFree(meta); cudaFree(xt); cudaFree(xs); cudaFree(y);
 }
 void ms_att_bench(int rows, int nb, int atp, int var, int reps) {

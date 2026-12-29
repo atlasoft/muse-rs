@@ -376,6 +376,34 @@ sums, same drafts. Measured and not kept:
   outside it), so under 2% net;
 * drafting 8 tokens instead of 16 while cycles verify 7 or fewer (101 of 112 on the hard turn): the cycle
   drops from 40.3 to 39.2 ms and the rare long accepted runs it misses cost as much (88.6 against 87.9 tok/s).
+* a draft tree (best-first over the candidates' selector scores, as in DDTree, all nodes verified in one
+  pass), simulated on 7,000 logged blocks with this engine's pass costs: 7 nodes accept 1 to 2% more than
+  the chain of 7 (5.53 against 5.49 and 4.47 against 4.38 tokens), 15 nodes accept 8 to 10% more than a
+  chain of 8 but need a 16-token pass, which costs more than that (0.5 ms per extra token, over 1 ms at a
+  50k context where the global attention dominates). Not built.
+
+* distant context for the drafter (its window is 2,048 tokens; HiDraft, arXiv 2612.14420, gives a windowed
+  drafter the far pages the target attends to). On a 43k-token coding turn: plain windows of 1,024 / 2,048 /
+  4,096 / 8,192 / everything accept 2.24 / 2.59 / 2.26 / 1.97 / 1.29 tokens per cycle, so the drafter wants
+  the window it was trained with; the 2,048 window plus 2 to 32 far pages chosen by the target's attention
+  (one global layer or eight) accepts 2.0 to 2.4 against 2.4 to 2.5 without them, the same as random pages,
+  and the first draft is right 77 to 78% of the time in every case. Not kept.
+
+**2-bit drafters.** A drafter whose feed-forward matrices are Q2_K (and whose conv tables are Q8_0) loads
+as it is: `k_q2k_imma` multiplies the 4-bit group scales into the operand registers (3 x 15 fits a byte)
+and gets a block's min term from one product over the sums of every 16 activations. A community drafter
+tuned at 2 bits accepts as much as the official 4-bit one (2.56 against 2.59 tokens per cycle on the hard
+turn, 14.0 against 14.0 on the easy one). The product itself, 6656 x 19968, 2-bit against 4-bit: 0.086 /
+0.122 ms for 1 input, 0.093 / 0.133 for 8, 0.128 / 0.135 for 16, the same from 32 up: with 16 inputs the
+kernel waits for the activations, not the weights, so a 16-token draft takes as long as before.
+
+**One scale per block.** Every 256-weight block of the INT4 file has the same scale and the same min in
+its eight sub-blocks, so the min term could be `min * sum(x)` per block and the metadata 16 bytes for two
+rows instead of 40. Measured on a 6656 x 19968 matrix against the kernel as it is (0.121 / 0.123 / 0.135 /
+0.203 / 0.350 ms for 1 / 8 / 16 / 32 / 64 inputs): the lean variant 0.113 / 0.126 / 0.145 / 0.195 and
+0.57 for 64; the same kernel body with only the compact metadata 0.117 / 0.127 / 0.148 / 0.198 / 0.350.
+The kernel already runs at the memory bandwidth and the second product per sub-block is not what it
+waits for. Not kept.
 
 Tried and off by default (`MUSE_CARRY=1`): when everything verified is accepted, reuse the unverified
 rest of the block instead of drafting again. Neutral within noise on five prompts.

@@ -23,7 +23,8 @@ extern "C" {
     fn ms_prep(x: P, g: P, w: P, norm: i32, eps: f32, xf: P, xi: P, sxf: P, sxi: P, xs: P, gmax: P, n: i32, nb: i32);
     fn ms_imma_setup(min_nb: i32) -> i32;
     fn ms_set_imma_seg(n: i32);
-    fn ms_igemm(nib: P, meta: P, xi: P, xs: P, y: P, rows: i32, cols: i32, act: i32, nb: i32) -> i32;
+    fn ms_igemm(nib: P, meta: P, xi: P, xs: P, y: P, rows: i32, cols: i32, act: i32, nb: i32, bits: i32) -> i32;
+    fn ms_set_q2_nt(n: i32);
     fn ms_gemv(nib: P, meta: P, nib2: P, meta2: P, xf: P, xi: P, sxf: P, sxi: P, scale: P, y: P, rows: i32, cols: i32, act: i32, nb: i32);
     fn ms_postnorm_add(upd: P, w: P, res: P, n: i32, eps: f32, nb: i32);
     #[allow(clippy::too_many_arguments)]
@@ -235,9 +236,34 @@ struct Mat {
     meta: P,
     rows: i32,
     cols: i32,
+    /// 4: Q4_K, 2: Q2_K
+    bits: i32,
 }
 
 fn upload_mat(g: &Gguf, names: &[String], bytes: &mut usize) -> Result<Mat> {
+    if g.t(&names[0])?.ty == crate::gguf::T_Q2_K {
+        let raws: Vec<crate::model::RawQ2K> = names.iter().map(|n| crate::model::raw_q2k(g, n)).collect::<Result<_>>()?;
+        let cols = raws[0].cols;
+        if raws.iter().any(|r| r.cols != cols) {
+            bail!("stacked matrices with different widths");
+        }
+        let rows: usize = raws.iter().map(|r| r.rows).sum();
+        let (nb, mb) = (rows * cols / 4, rows * cols / 256 * 20);
+        let (mut nib, mut meta) = (vec![0u8; nb], vec![0u8; mb]);
+        let mut r0 = 0;
+        for r in &raws {
+            r.repack(&mut nib[r0 * cols / 4..(r0 + r.rows) * cols / 4], &mut meta[r0 * cols / 256 * 20..(r0 + r.rows) * cols / 256 * 20]);
+            r0 += r.rows;
+        }
+        let (dn, dm) = (dev_alloc(nb)?, dev_alloc(mb)?);
+        unsafe {
+            ms_upload(dn, nib.as_ptr() as *const c_void, nb);
+            ms_upload(dm, meta.as_ptr() as *const c_void, mb);
+        }
+        check()?;
+        *bytes += nb + mb;
+        return Ok(Mat { nib: dn, meta: dm, rows: rows as i32, cols: cols as i32, bits: 2 });
+    }
     let raws: Vec<RawQ4K> = names.iter().map(|n| raw_q4k(g, n)).collect::<Result<_>>()?;
     let cols = raws[0].cols;
     if raws.iter().any(|r| r.cols != cols) {
@@ -259,7 +285,7 @@ fn upload_mat(g: &Gguf, names: &[String], bytes: &mut usize) -> Result<Mat> {
     }
     check()?;
     *bytes += nb + mb;
-    Ok(Mat { nib: dn, meta: dm, rows: rows as i32, cols: cols as i32 })
+    Ok(Mat { nib: dn, meta: dm, rows: rows as i32, cols: cols as i32, bits: 4 })
 }
 
 struct Layer {
@@ -961,9 +987,10 @@ impl<'a> GpuEngine<'a> {
         }
     }
     unsafe fn gemv(&self, m: &Mat, pair: Option<&Mat>, y: P, act: i32, nb: usize) {
-        if pair.is_none() && ms_igemm(m.nib, m.meta, self.cur_i, self.scale, y, m.rows, m.cols, act, nb as i32) != 0 {
+        if pair.is_none() && ms_igemm(m.nib, m.meta, self.cur_i, self.scale, y, m.rows, m.cols, act, nb as i32, m.bits) != 0 {
             return;
         }
+        assert!(m.bits == 4 && pair.map_or(true, |p| p.bits == 4), "2-bit matrices need the integer tensor-core kernel");
         let (n2, m2) = pair.map_or((NULL, NULL), |p| (p.nib, p.meta));
         ms_gemv(m.nib, m.meta, n2, m2, self.cur_f, self.cur_i, self.sxf, self.sxq, self.scale, y, m.rows, m.cols, act, nb as i32);
     }
@@ -1178,6 +1205,9 @@ impl<'a> GpuEngine<'a> {
         let (swa, gs) = (u("attention.sliding_window")?, u("conv_group_size")?);
         let ring = swa + RING_PAD;
         let t0 = Instant::now();
+        if let Some(v) = std::env::var("MUSE_Q2_NT").ok().and_then(|v| v.parse().ok()) {
+            unsafe { ms_set_q2_nt(v) };
+        }
         let mut bytes = 0usize;
         let mut layers = Vec::new();
         for il in 0..u("block_count")? {
@@ -1189,6 +1219,7 @@ impl<'a> GpuEngine<'a> {
                 meta: unsafe { (qkv.meta as *mut u8).add(4096 * n / 256 * 20) as P },
                 rows: (2 * nk * 128) as i32,
                 cols: qkv.cols,
+                bits: 4,
             };
             layers.push(DLayer {
                 attn_norm: fv(&nm("attn_norm"))?,

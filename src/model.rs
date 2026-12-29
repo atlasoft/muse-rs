@@ -110,6 +110,69 @@ pub fn raw_q4k<'a>(g: &'a Gguf, name: &str) -> Result<RawQ4K<'a>> {
     Ok(RawQ4K { b: g.bytes(name)?, rows, cols })
 }
 
+/// A Q2_K matrix as stored in the file: 84-byte blocks {u8 scale_min[16]; u8 q[64]; f16 d; f16 dmin}.
+pub struct RawQ2K<'a> {
+    pub b: &'a [u8],
+    pub rows: usize,
+    pub cols: usize,
+}
+pub fn raw_q2k<'a>(g: &'a Gguf, name: &str) -> Result<RawQ2K<'a>> {
+    let t = g.t(name)?;
+    if t.ty != crate::gguf::T_Q2_K {
+        bail!("{name}: expected Q2_K, got type {}", t.ty);
+    }
+    let (cols, rows) = (t.dims[0] as usize, t.dims[1] as usize);
+    if cols % 256 != 0 {
+        bail!("{name}: {cols} columns is not a multiple of 256");
+    }
+    Ok(RawQ2K { b: g.bytes(name)?, rows, cols })
+}
+impl<'a> RawQ2K<'a> {
+    /// Repack for k_q2k_imma (see cuda/kernels.cu): nib [rows/16][cols/256][32 lanes][32], meta as Q4_K's
+    /// with the two groups of a sub-block in the nibbles of its scale / min byte.
+    pub fn repack(&self, nib: &mut [u8], meta: &mut [u8]) {
+        use rayon::prelude::*;
+        let nsb = self.cols / 256;
+        assert!(self.rows % 16 == 0 && self.cols % 256 == 0, "matrix shape {}x{} does not tile", self.rows, self.cols);
+        assert_eq!(nib.len(), self.rows * nsb * 64);
+        nib.par_chunks_exact_mut(16 * nsb * 64).zip(meta.par_chunks_exact_mut(16 * nsb * 20)).enumerate().for_each(|(g, (n, m))| {
+            for sb in 0..nsb {
+                for gid in 0..8 {
+                    for hi in 0..2 {
+                        let blk = &self.b[((g * 16 + gid + 8 * hi) * nsb + sb) * 84..][..84];
+                        let (sc, qs) = (&blk[..16], &blk[16..80]);
+                        // weight `col` of the block: group col / 16 = half * 8 + j * 2 + p
+                        let q = |col: usize| {
+                            let (gq, l) = (col / 16, col % 16);
+                            (qs[(gq / 8) * 32 + (gq % 2) * 16 + l] >> (2 * ((gq % 8) / 2))) & 3
+                        };
+                        for tig in 0..4 {
+                            let rec = &mut n[(sb * 32 + gid * 4 + tig) * 32..][..32];
+                            for jj in 0..2 {
+                                for h in 0..2 {
+                                    for b in 0..4 {
+                                        let mut v = 0u8;
+                                        for f in 0..4 {
+                                            v |= q(32 * (4 * jj + f) + 16 * h + 4 * tig + b) << (2 * f);
+                                        }
+                                        rec[jj * 16 + (hi * 2 + h) * 4 + b] = v;
+                                    }
+                                }
+                            }
+                        }
+                        let e = &mut m[((sb * 8 + gid) * 2 + hi) * 20..][..20];
+                        e[..4].copy_from_slice(&blk[80..84]);
+                        for t in 0..8 {
+                            e[4 + t] = (sc[2 * t] & 15) | ((sc[2 * t + 1] & 15) << 4);
+                            e[12 + t] = (sc[2 * t] >> 4) | ((sc[2 * t + 1] >> 4) << 4);
+                        }
+                    }
+                }
+            }
+        });
+    }
+}
+
 /// 6-bit scale and min of sub-block j (0..8) from the 12 packed bytes.
 #[inline]
 pub fn scale_min(j: usize, q: &[u8]) -> (u8, u8) {

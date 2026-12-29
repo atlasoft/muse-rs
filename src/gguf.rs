@@ -9,6 +9,7 @@ pub const T_Q8_0: u32 = 8;
 pub const T_BF16: u32 = 30;
 pub const T_MXFP4: u32 = 39;
 pub const T_Q4_K: u32 = 12;
+pub const T_Q2_K: u32 = 10;
 pub const T_Q6_K: u32 = 14;
 
 #[derive(Debug, Clone)]
@@ -128,6 +129,12 @@ pub fn type_nbytes(ty: u32, n: usize) -> Result<usize> {
         13 => n / 256 * 176,
         T_Q6_K => n / 256 * 210,
         15 => n / 256 * 292,
+        // read by nothing here (a drafter's own trimmed head and its token table)
+        23 => n / 256 * 136,
+        24 => n,
+        25 => n * 2,
+        26 => n * 4,
+        27 => n * 8,
         _ => bail!("gguf: unsupported tensor type id {ty}"),
     })
 }
@@ -253,6 +260,10 @@ impl Gguf {
                 .map(|c| f32::from_bits((u16::from_le_bytes(c.try_into().unwrap()) as u32) << 16))
                 .collect(),
             T_F16 => b.chunks_exact(2).map(|c| f16_to_f32(u16::from_le_bytes(c.try_into().unwrap()))).collect(),
+            T_Q8_0 => b.chunks_exact(34).flat_map(|c| {
+                let d = f16_to_f32(u16::from_le_bytes([c[0], c[1]]));
+                c[2..].iter().map(move |q| d * (*q as i8) as f32)
+            }).collect(),
             _ => bail!("{name}: expected a float tensor, got type {}", t.ty),
         })
     }
