@@ -389,6 +389,26 @@ sums, same drafts. Measured and not kept:
   (one global layer or eight) accepts 2.0 to 2.4 against 2.4 to 2.5 without them, the same as random pages,
   and the first draft is right 77 to 78% of the time in every case. Not kept.
 
+* copy drafts (when the last 16 tokens stand earlier in the context, verify what followed them there, up
+  to a whole pass, with no draft pass). A simulation on the logged sessions promised 14 to 23%, against a
+  drafter modelled at 7 verified tokens. In the engine, on six real turns, with the output unchanged: when
+  every match is copied the turn of parallel tool calls goes from 280 to 240-260 tok/s (a copy is right
+  for 15 tokens of the 24 verified; the drafter gets 14 of 15 there for less); when a copy has to promise
+  more tokens per millisecond than the drafter has been giving, it is chosen once in 3,000 tokens. Where
+  text repeats the drafter is already at its best. Not kept.
+
+**Fine-tuning the drafter.** `MUSE_FEAT_DUMP=DIR` makes a generation write what the drafter was given
+(its context vector of every position, the tokens) and, with `MUSE_FEAT_DUMP_DRAFTS=1`, the drafts
+themselves; the server does so only for requests that carry `"muse_dump": true`. `tools/drafter-ft` has
+the drafter in PyTorch as this engine runs it (against the engine's own drafts: final states at cosine
+0.998, same top candidate 94.6% of the time), a trainer for its float tensors (the dynamic-convolution
+projections and bases, the norms: 111M parameters; the 4-bit matrices stay as they are) and an exporter.
+On 528k generated tokens (edit requests in 14 languages, mostly Rust, from CommitPackFT, and SWE-bench
+Verified), 6,000 steps: held-out loss 3.63 -> 2.97, first draft right 86.6 -> 86.9%, 6.60 -> 6.63 of 15
+right in a row; in the engine the tuned drafter accepts 2.32 against 2.59 tokens per cycle on the hard
+turn and the same on the easy one. The official drafter is already trained quantisation-aware, and what
+could move its accuracy is in the 4-bit matrices. Not kept as a model; the tools are.
+
 **2-bit drafters.** A drafter whose feed-forward matrices are Q2_K (and whose conv tables are Q8_0) loads
 as it is: `k_q2k_imma` multiplies the 4-bit group scales into the operand registers (3 x 15 fits a byte)
 and gets a block's min term from one product over the sums of every 16 activations. A community drafter
@@ -396,6 +416,14 @@ tuned at 2 bits accepts as much as the official 4-bit one (2.56 against 2.59 tok
 turn, 14.0 against 14.0 on the easy one). The product itself, 6656 x 19968, 2-bit against 4-bit: 0.086 /
 0.122 ms for 1 input, 0.093 / 0.133 for 8, 0.128 / 0.135 for 16, the same from 32 up: with 16 inputs the
 kernel waits for the activations, not the weights, so a 16-token draft takes as long as before.
+
+**Activations of a long pass.** With 64 inputs a 16-row block reads eight times more activation bytes
+than weight bytes, from L2: with the activations pinned in L1 the 6656 x 19968 product takes 0.276 ms
+instead of 0.353 (0.158 / 0.205 for 32 inputs, 0.132 / 0.137 for 16). Two kernels that fetch them once for
+32 or 64 rows and keep them in registers gave the same bits and were slower: weight tiles read again per
+input tile 0.57 / 0.63 ms, weight tiles in registers as well (16 warps, 128 registers each) 0.66 / 0.91.
+The running sums of 2 or 4 row tiles times 8 input tiles do not fit in registers next to the operands.
+Not kept.
 
 **One scale per block.** Every 256-weight block of the INT4 file has the same scale and the same min in
 its eight sub-blocks, so the min term could be `min * sum(x)` per block and the metadata 16 bytes for two

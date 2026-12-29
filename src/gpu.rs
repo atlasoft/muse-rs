@@ -173,6 +173,46 @@ const RING_PAD: usize = 64;
 /// largest top-k selected on the GPU
 pub const TOPK_MAX: usize = 64;
 
+/// MUSE_FEAT_DUMP=DIR (training data for the drafter): every generation writes DIR/NNNNN.fc, records
+/// {u32 pos0, u32 count, count x n_embd f16}: the drafter's context vectors (fc output, before its norm)
+/// of the positions given to it, and DIR/NNNNN.ids {u32 prompt tokens, then all token ids as u32}.
+/// With MUSE_FEAT_DUMP_DRAFTS=1 also DIR/NNNNN.dr, a record per draft: {u32 pos, u32 last, u32 nb,
+/// nb x 16 i32 candidate ids, nb x 16 f32 logits, nb x n_embd f16 final states}.
+static FDUMP: std::sync::Mutex<Option<(std::path::PathBuf, std::fs::File, Option<std::fs::File>)>> = std::sync::Mutex::new(None);
+static FDUMP_N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// The server dumps only the requests that ask for it ("muse_dump": true); the command line always does.
+static FDUMP_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+pub fn feat_dump_enable(on: bool) {
+    FDUMP_ON.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+pub fn feat_dump_start() -> Result<()> {
+    let Ok(dir) = std::env::var("MUSE_FEAT_DUMP") else { return Ok(()) };
+    if !FDUMP_ON.load(std::sync::atomic::Ordering::Relaxed) {
+        return Ok(());
+    }
+    std::fs::create_dir_all(&dir)?;
+    let mut k = FDUMP_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut base = std::path::Path::new(&dir).join(format!("{k:05}"));
+    while base.with_extension("ids").exists() || base.with_extension("fc").exists() {
+        k = FDUMP_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        base = std::path::Path::new(&dir).join(format!("{k:05}"));
+    }
+    let fc = std::fs::File::create(base.with_extension("fc"))?;
+    let dr = if std::env::var("MUSE_FEAT_DUMP_DRAFTS").is_ok() { Some(std::fs::File::create(base.with_extension("dr"))?) } else { None };
+    *FDUMP.lock().unwrap() = Some((base, fc, dr));
+    Ok(())
+}
+pub fn feat_dump_end(n_prompt: usize, toks: &[u32]) -> Result<()> {
+    let Some((base, _, _)) = FDUMP.lock().unwrap().take() else { return Ok(()) };
+    let mut b = Vec::with_capacity(4 + toks.len() * 4);
+    b.extend_from_slice(&(n_prompt as u32).to_le_bytes());
+    toks.iter().for_each(|t| b.extend_from_slice(&t.to_le_bytes()));
+    std::fs::write(base.with_extension("ids"), b)?;
+    Ok(())
+}
+fn f16_bytes(v: &[f32]) -> Vec<u8> {
+    v.iter().flat_map(|x| crate::gguf::f32_to_f16(*x).to_le_bytes()).collect()
+}
 fn check() -> Result<()> {
     let e = unsafe { ms_err() };
     if e != 0 {
@@ -1809,6 +1849,14 @@ impl<'a> GpuEngine<'a> {
                 ms_upload(self.rope, self.io_rope as *const c_void, c * hd * 4);
                 self.prep(off(d.feat, done * nt * n), NULL, NULL, false, nt * n, c);
                 self.gemv(&d.fc, None, self.upd, ACT_NONE, c);
+                if let Some((_, f, _)) = FDUMP.lock().unwrap().as_mut() {
+                    use std::io::Write;
+                    let mut h = vec![0.0f32; c * n];
+                    ms_download(h.as_mut_ptr() as *mut c_void, self.upd, c * n * 4);
+                    f.write_all(&((pos0 + done) as u32).to_le_bytes())?;
+                    f.write_all(&(c as u32).to_le_bytes())?;
+                    f.write_all(&f16_bytes(&h))?;
+                }
                 ms_prep(self.upd, NULL, d.enc_norm, 1, d.eps, self.cur_f, self.cur_i, self.sxf, self.sxq, self.scale, self.gmax, n as i32, c as i32);
                 let ysz = 2 * d.nk * hd;
                 for l in &d.layers {
@@ -1936,6 +1984,17 @@ impl<'a> GpuEngine<'a> {
             ms_download(pair.as_mut_ptr() as *mut c_void, d.pair, (nb - 1) * k * k * 4);
         }
         check()?;
+        if let Some((_, _, Some(f))) = FDUMP.lock().unwrap().as_mut() {
+            use std::io::Write;
+            let mut h = vec![0.0f32; nb * n];
+            unsafe { ms_download(h.as_mut_ptr() as *mut c_void, self.cur_f, nb * n * 4) };
+            for v in [pos as u32, last, nb as u32] {
+                f.write_all(&v.to_le_bytes())?;
+            }
+            f.write_all(&ids.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())?;
+            f.write_all(&vals.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())?;
+            f.write_all(&f16_bytes(&h))?;
+        }
         let t1 = Instant::now();
         // index of the token chosen at the previous position among that position's candidates
         let mut prev = 0;

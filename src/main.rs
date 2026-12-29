@@ -470,6 +470,7 @@ fn generate(e: &mut gpu::GpuEngine, tk: &tok::Tokenizer, a: &Args, ids: &[u32], 
     if ids.len() + 1 >= a.ctx && a.page == 0 {
         bail!("prompt is {} tokens, context is {}", ids.len(), a.ctx);
     }
+    gpu::feat_dump_start()?;
     // start > 0: the caller put the engine at that position of this prompt (a snapshot)
     if start == 0 {
         e.truncate(0);
@@ -825,6 +826,7 @@ fn generate(e: &mut gpu::GpuEngine, tk: &tok::Tokenizer, a: &Args, ids: &[u32], 
         let n = e.prof.tokens as f64;
         eprintln!("[profile] per token: attention {:.2} ms, ffn {:.2} ms, head+io {:.2} ms", e.prof.attn / n * 1e3, e.prof.ffn / n * 1e3, e.prof.head / n * 1e3);
     }
+    gpu::feat_dump_end(ids.len(), &[ids, &held[..]].concat())?;
     Ok(Stats { prompt_tokens: ids.len(), out_tokens: n_out, finished, held })
 }
 

@@ -589,6 +589,7 @@ impl Server<'_, '_> {
         if start > 0 {
             eprintln!("[serve] request {n}: {start} of {} prompt tokens continued from a snapshot", ids.len());
         }
+        crate::gpu::feat_dump_enable(req.get("muse_dump").and_then(Value::as_bool).unwrap_or(false));
         let st = generate(self.e, self.tk, &a, &ids, n_keep, &chunks, &mut sink, start, &stops, &mut at_stop)?;
         if n_keep == 0 && !st.held.is_empty() {
             let mut snap = self.cache.spare.pop().unwrap_or_default();
