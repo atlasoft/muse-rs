@@ -180,7 +180,13 @@ take 2.5 minutes to read).
 While a save is being written the directory holds no valid state (`meta.json` is removed first and
 written last), so a crash in that window means reading the prompt again, never a wrong state. A
 directory saved with another model, `--ctx`, drafter, `MUSE_KV` or with / without `--page` is ignored.
-One conversation is kept: the last one that got a reply. To branch, copy the directory.
+Two conversations are kept (`MUSE_PERSIST_SLOTS`, 1 to 8): the first in `DIR`, the others in
+`DIR/slot-N`. A request that does not continue the conversation the engine holds but one of the
+others gets that one loaded from its directory; a new conversation is written over the least recently
+used of the others. So two clients that take turns each find their own state again. Two
+conversations of 18k and 11k tokens taking turns: 1.3-3.5 s per request instead of 19-32 s with one
+slot (0.2 s of it the load), the same replies. Only `DIR` itself is loaded when the server starts.
+To branch, copy the directory.
 
 Checked by answering three turns with the server killed and started between them: the same replies
 and the same cached-token counts as one server that stayed up (without `--page`; with a small `--page`

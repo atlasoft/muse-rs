@@ -415,6 +415,39 @@ struct Server<'e, 'g> {
     last: Value,
     /// --persist: the directory and what names model and settings in it
     persist: Option<(String, String)>,
+    /// --persist: the conversations kept on disk; `cur` is the one the engine holds
+    slots: Vec<Slot>,
+    cur: usize,
+    tick: u64,
+}
+
+/// A conversation in a state directory: its tokens and the lengths its snapshots stand after.
+#[derive(Default)]
+struct Slot {
+    dir: String,
+    toks: Vec<u32>,
+    lens: Vec<usize>,
+    used: u64,
+}
+impl Slot {
+    /// The longest saved position this prompt continues from.
+    fn fit(&self, ids: &[u32]) -> usize {
+        self.lens.iter().copied().filter(|&l| l < ids.len() && l <= self.toks.len() && self.toks[..l] == ids[..l]).max().unwrap_or(0)
+    }
+    /// What a state directory holds, read without loading it.
+    fn peek(dir: String) -> Slot {
+        let mut s = Slot { dir, ..Default::default() };
+        let (Ok(meta), Ok(tb)) = (std::fs::read(format!("{}/meta.json", s.dir)), std::fs::read(format!("{}/tokens.bin", s.dir))) else { return s };
+        let Ok(j) = serde_json::from_slice::<Value>(&meta) else { return s };
+        s.toks = tb.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        s.lens = j["snaps"].as_array().map_or(&[][..], |v| &v[..]).iter().filter_map(|x| x["tokens"].as_u64()).map(|x| x as usize).chain([s.toks.len()]).collect();
+        s
+    }
+}
+/// Conversations kept under --persist (MUSE_PERSIST_SLOTS): the first in the directory itself, the
+/// others in `slot-N` below it. Two clients that take turns each find their own again.
+fn persist_slots() -> usize {
+    std::env::var("MUSE_PERSIST_SLOTS").ok().and_then(|v| v.parse().ok()).unwrap_or(2usize).clamp(1, 8)
 }
 
 impl Server<'_, '_> {
@@ -438,12 +471,47 @@ impl Server<'_, '_> {
         // at and after the position it starts from, so the snapshots at or below it stay valid and the
         // others are gone the moment it begins.
         let usable = |t: &Vec<u32>| n_keep == 0 && t.len() < ids.len() && ids[..t.len()] == t[..];
-        let mut start = self.cache.snaps.iter().filter(|(t, s)| usable(t) && self.e.snapshot_ok(s)).map(|(t, _)| t.len()).max().unwrap_or(0);
+        let live = |c: &Cache, e: &gpu::GpuEngine| c.snaps.iter().filter(|(t, s)| usable(t) && e.snapshot_ok(s)).map(|(t, _)| t.len()).max().unwrap_or(0);
+        let mut start = live(&self.cache, self.e);
+        let eot = self.tk.id("<|eot|>");
+        let sys_end = ids.iter().position(|t| Some(*t) == eot).map_or(0, |p| p + 1);
+        if let (Some((_, ident)), true) = (&self.persist, n_keep == 0 && start <= sys_end && self.slots.len() > 1) {
+            // Not the conversation the engine holds. One that was saved is taken up from its directory;
+            // else this is a new one, written where the least recently used one is, so that the
+            // conversation left here can be found again.
+            let cur = self.cur;
+            let best = (0..self.slots.len()).filter(|&k| k != cur).map(|k| (self.slots[k].fit(&ids), k)).max().filter(|x| x.0 > start.max(sys_end));
+            if let Some((len, k)) = best {
+                let t0 = Instant::now();
+                self.cache.spare.extend(std::mem::take(&mut self.cache.snaps).into_iter().map(|x| x.1));
+                self.e.truncate(0);
+                self.pages.vecs.clear();
+                self.cur = k;
+                match self.e.persist_load(&self.slots[k].dir, ident, &mut self.cache.spare) {
+                    Ok(Some(snaps)) => {
+                        eprintln!("[state] request {n}: conversation of {} tokens taken up from {} in {:.2}s ({len} of its tokens start this prompt)", self.slots[k].toks.len(), self.slots[k].dir, t0.elapsed().as_secs_f64());
+                        crate::otel::span("persist_switch", t0, json!({"tokens": self.slots[k].toks.len(), "matched": len}));
+                        self.cache.snaps.extend(snaps);
+                    }
+                    r => {
+                        if let Err(err) = r {
+                            eprintln!("[state] {} could not be loaded ({err:#})", self.slots[k].dir);
+                        }
+                        self.e.truncate(0);
+                        self.e.persist_reset();
+                        (self.slots[k].toks, self.slots[k].lens) = (Vec::new(), Vec::new());
+                    }
+                }
+                start = live(&self.cache, self.e);
+            } else if self.slots[cur].toks.len() > sys_end && self.slots[cur].fit(&ids) <= sys_end {
+                self.cur = (0..self.slots.len()).filter(|&k| k != cur).min_by_key(|&k| self.slots[k].used).unwrap();
+                (self.slots[self.cur].toks, self.slots[self.cur].lens) = (Vec::new(), Vec::new());
+                self.e.persist_reset();
+            }
+        }
         if let Some((_, snap)) = self.cache.snaps.iter().find(|(t, _)| t.len() == start && start > 0) {
             self.e.restore(snap)?;
         }
-        let eot = self.tk.id("<|eot|>");
-        let sys_end = ids.iter().position(|t| Some(*t) == eot).map_or(0, |p| p + 1);
         // Nothing to continue from, but the conversation may be one that is held under another system
         // message (a client that asks for a summary of it, with other instructions and no tools): then
         // only the system message is swapped. Else a system message that was read before is put back.
@@ -601,7 +669,8 @@ impl Server<'_, '_> {
         if a.page > 0 && n_keep == 0 {
             self.pages.index(self.e, self.tk, &a, &[&ids[..], &st.held[..]].concat(), delta)?;
         }
-        if let (Some((dir, ident)), true) = (&self.persist, n_keep == 0 && !st.held.is_empty()) {
+        if let (Some((_, ident)), true) = (&self.persist, n_keep == 0 && !st.held.is_empty()) {
+            let dir = &self.slots[self.cur].dir.clone();
             // what the next request of this conversation continues from, kept for the next run too; with
             // the snapshots after the system message and after the prompt (a client that sends the reply
             // back changed continues from there)
@@ -610,6 +679,12 @@ impl Server<'_, '_> {
             let extra: Vec<(usize, &gpu::Snapshot)> = self.cache.snaps.iter().filter(|(t, sn)| (t.len() == ids.len() || t.len() == sys_end) && toks[..t.len()] == t[..] && self.e.snapshot_ok(sn)).map(|(t, sn)| (t.len(), sn)).collect();
             match self.e.persist_save(dir, &toks, ident, &extra) {
                 Ok(bytes) => {
+                    self.tick += 1;
+                    let lens: Vec<usize> = extra.iter().map(|x| x.0).chain([toks.len()]).collect();
+                    drop(extra);
+                    let sl = &mut self.slots[self.cur];
+                    (sl.lens, sl.used) = (lens, self.tick);
+                    sl.toks.clone_from(&toks);
                     eprintln!("[state] {} tokens kept in {dir} ({:.0} MB written in {:.2}s)", toks.len(), bytes as f64 / 1e6, t0.elapsed().as_secs_f64());
                     crate::otel::span("persist_save", t0, json!({"tokens": toks.len(), "bytes": bytes}));
                 }
@@ -725,10 +800,11 @@ pub fn run(e: &mut gpu::GpuEngine, tk: &tok::Tokenizer, a: &Args) -> Result<()> 
     }
     eprintln!("[serve] http://127.0.0.1:{port}/v1/chat/completions (model \"{MODEL_NAME}\", context {} tokens)", a.ctx);
     let persist = a.persist.clone().map(|d| (d, format!("{} ({} bytes), drafter {}", a.model, std::fs::metadata(&a.model).map_or(0, |m| m.len()), e.has_drafter())));
-    let mut srv = Server { e, tk, base: a, cache: Cache::default(), pages: PageIndex::default(), log_dir, last: Value::Null, persist };
+    let slots: Vec<Slot> = persist.iter().flat_map(|(d, _)| (0..persist_slots()).map(move |k| Slot::peek(if k == 0 { d.clone() } else { format!("{d}/slot-{k}") }))).collect();
+    let mut srv = Server { e, tk, base: a, cache: Cache::default(), pages: PageIndex::default(), log_dir, last: Value::Null, persist, slots, cur: 0, tick: 0 };
     if let Some((dir, ident)) = &srv.persist {
         let t0 = Instant::now();
-        match srv.e.persist_load(dir, ident) {
+        match srv.e.persist_load(dir, ident, &mut srv.cache.spare) {
             Ok(Some(snaps)) => {
                 eprintln!("[state] conversation of {} tokens taken up from {dir} in {:.2}s ({} snapshots)", snaps.last().map_or(0, |x| x.0.len()), t0.elapsed().as_secs_f64(), snaps.len());
                 srv.cache.snaps.extend(snaps);

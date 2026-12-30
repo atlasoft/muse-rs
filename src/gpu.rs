@@ -1652,9 +1652,15 @@ impl<'a> GpuEngine<'a> {
         Ok(written)
     }
 
+    /// The next `persist_save` goes to a directory that holds something else: every row is written.
+    pub fn persist_reset(&mut self) {
+        self.persist_rows = 0;
+        self.dirty.set(0);
+    }
     /// Take up the context a state directory holds: the tokens it stands after and a snapshot there.
     /// None (with the reason on stderr unless there is simply nothing): the engine is untouched.
-    pub fn persist_load(&mut self, dir: &str, ident: &str) -> Result<Option<Vec<(Vec<u32>, Snapshot)>>> {
+    /// `spare`: snapshots no longer in use, whose device buffers are taken before new ones are made.
+    pub fn persist_load(&mut self, dir: &str, ident: &str, spare: &mut Vec<Snapshot>) -> Result<Option<Vec<(Vec<u32>, Snapshot)>>> {
         use std::io::{Read, Seek, SeekFrom};
         let Ok(text) = std::fs::read(format!("{dir}/meta.json")) else { return Ok(None) };
         let j: serde_json::Value = serde_json::from_slice(&text)?;
@@ -1729,21 +1735,25 @@ impl<'a> GpuEngine<'a> {
             let g = |k: &str| x[k].as_u64().unwrap_or(0) as usize;
             let Ok(f) = std::fs::File::open(format!("{dir}/{}", x["file"].as_str().unwrap_or(""))) else { continue };
             let mut f = std::io::BufReader::with_capacity(1 << 22, f);
-            let mut sn = Snapshot { pos: g("pos"), goff: g("goff"), evicted: g("evicted"), epoch: self.page.epoch, ..Default::default() };
+            if g("tokens") > toks.len() {
+                continue;
+            }
+            let mut sn = spare.pop().unwrap_or_default();
+            (sn.pos, sn.goff, sn.evicted, sn.epoch) = (g("pos"), g("goff"), g("evicted"), self.page.epoch);
+            sn.segs.clear();
+            if sn.bufs.len() != bufs.len() {
+                sn.bufs = bufs.iter().map(|b| dev_alloc(b.1)).collect::<Result<_>>()?;
+            }
             let mut host = Vec::new();
-            for (_, n) in &bufs {
+            for (b, (_, n)) in sn.bufs.iter().zip(&bufs) {
                 host.resize(*n, 0u8);
                 f.read_exact(&mut host)?;
-                let b = dev_alloc(*n)?;
-                unsafe { ms_upload(b, host.as_ptr() as *const c_void, *n) };
-                sn.bufs.push(b);
+                unsafe { ms_upload(*b, host.as_ptr() as *const c_void, *n) };
             }
-            if g("tokens") <= toks.len() {
-                out.push((toks[..g("tokens")].to_vec(), sn));
-            }
+            out.push((toks[..g("tokens")].to_vec(), sn));
         }
         check()?;
-        let mut s = Snapshot::default();
+        let mut s = spare.pop().unwrap_or_default();
         self.snapshot(&mut s)?;
         out.push((toks, s));
         Ok(Some(out))
